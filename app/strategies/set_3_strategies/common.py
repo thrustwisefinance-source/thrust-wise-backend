@@ -137,9 +137,14 @@ def prices_to_frame(rows: list[Any]) -> pd.DataFrame:
     Column ``price`` is the adjusted close (falls back to close), so strategy
     and Buy & Hold are both measured on the same total-return basis.
     Non-positive / NaN prices are dropped; duplicate dates keep the last row.
+
+    ``open`` / ``high`` / ``low`` (raw, as stored) are carried as additional
+    columns - NaN when the source row has none - for strategies that need the
+    daily range or the opening gap. Existing consumers only read ``price`` /
+    ``close`` / ``volume`` and are unaffected.
     """
     if not rows:
-        return pd.DataFrame(columns=["price", "close", "volume"])
+        return pd.DataFrame(columns=["price", "close", "volume", "open", "high", "low"])
     records = []
     for r in rows:
         adj = getattr(r, "adjusted_close", None)
@@ -151,10 +156,15 @@ def prices_to_frame(rows: list[Any]) -> pd.DataFrame:
                 "price": price,
                 "close": close,
                 "volume": getattr(r, "volume", 0) or 0,
+                "open": getattr(r, "open", None),
+                "high": getattr(r, "high", None),
+                "low": getattr(r, "low", None),
             }
         )
     frame = pd.DataFrame.from_records(records).set_index("date").sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
+    for col in ("open", "high", "low"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
     frame["price"] = pd.to_numeric(frame["price"], errors="coerce")
     frame = frame[frame["price"].notna() & (frame["price"] > 0)]
     return frame

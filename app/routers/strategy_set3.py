@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ValidationError
@@ -40,11 +40,14 @@ from app.models import DailyPrice
 from app.routers.deps import load_prices, resolve_meta
 from app.schemas.common import ApiResponse
 from app.schemas.strategy_set3 import (
+    BayesianParams,
     CalendarSet3Response,
+    ControlChartParams,
     PortfolioSet3Response,
     QuantitativeSet3Response,
     RandomizedSimulationParams,
     RegimeSet3Response,
+    RsiMacdParams,
     Set3StrategyInfo,
     TechnicalSet3Response,
 )
@@ -276,6 +279,100 @@ def randomized_simulation_params(
         raise HTTPException(status_code=422, detail=msg) from exc
 
 
+def _params_error(exc: ValidationError) -> HTTPException:
+    msg = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
+    return HTTPException(status_code=422, detail=msg)
+
+
+def rsi_macd_params(
+    rsi_period: int = Query(14, ge=2, le=100, description="RSI look-back (bars)"),
+    rsi_oversold: float = Query(30.0, gt=0, lt=50, description="RSI level below which a BUY state needs MACD above its signal line"),
+    rsi_overbought: float = Query(70.0, gt=50, lt=100, description="RSI level above which a SELL state needs MACD below its signal line"),
+    macd_fast: int = Query(12, ge=2, le=100, description="MACD fast EMA span"),
+    macd_slow: int = Query(26, ge=3, le=250, description="MACD slow EMA span (must exceed macd_fast)"),
+    macd_signal: int = Query(9, ge=2, le=100, description="MACD signal-line EMA span"),
+    series_points: int = Query(250, ge=10, le=5000, description="Most recent bars returned in chartData"),
+) -> RsiMacdParams:
+    try:
+        return RsiMacdParams(
+            rsi_period=rsi_period,
+            rsi_oversold=rsi_oversold,
+            rsi_overbought=rsi_overbought,
+            macd_fast=macd_fast,
+            macd_slow=macd_slow,
+            macd_signal=macd_signal,
+            series_points=series_points,
+        )
+    except ValidationError as exc:
+        raise _params_error(exc) from exc
+
+
+def bayesian_params(
+    bayes_horizon_days: int = Query(1, ge=1, le=20, description="Outcome horizon: return from the setup day's close to the close N trading days later"),
+    bayes_setup_direction: Literal["up", "down", "any"] = Query("up", description="Opening-gap direction that defines the setup"),
+    bayes_gap_min_pct: float = Query(0.5, ge=0, le=20, description="Minimum opening gap vs previous close (%)"),
+    bayes_min_relative_volume: float = Query(1.5, ge=0, le=20, description="Minimum volume / average volume of the previous look-back days"),
+    bayes_volume_lookback: int = Query(20, ge=5, le=250, description="Days used for the average-volume baseline"),
+    bayes_min_setup_observations: int = Query(20, ge=5, le=1000, description="Independent setup outcomes required before the sample is called adequate (and Kelly is shown)"),
+    bayes_lookback_days: int | None = Query(None, ge=90, le=36500, description="Calendar-day window ending at the newest price; default all stored history"),
+    bayes_prior_mean_pct: float = Query(0.0, ge=-5, le=5, description="Prior mean return (%); 0 = no edge a priori"),
+    bayes_prior_strength: float = Query(1.0, gt=0, le=100, description="Prior strength kappa0 in pseudo-observations"),
+    bayes_prior_dof: float = Query(4.0, ge=3, le=100, description="Prior degrees of freedom nu0 (variance prior)"),
+    bayes_loss_threshold_pct: float = Query(1.0, gt=0, le=50, description="Loss size (%) for P(loss beyond threshold)"),
+    bayes_kelly_fraction_multiplier: float = Query(0.5, gt=0, le=1, description="Fractional-Kelly multiplier applied to the uncertainty-adjusted fraction"),
+    bayes_kelly_cap: float = Query(1.0, gt=0, le=1, description="Upper cap of the Kelly metric (1 = no leverage)"),
+    bayes_seed: int = Query(42, ge=0, le=2**31 - 1, description="Seed of the Monte-Carlo step (comparison + Kelly uncertainty)"),
+    bayes_n_draws: int = Query(20000, ge=1000, le=200000, description="Monte-Carlo draws"),
+    bayes_max_events: int = Query(50, ge=0, le=500, description="Most recent setup events returned"),
+) -> BayesianParams:
+    try:
+        return BayesianParams(
+            horizon_days=bayes_horizon_days,
+            setup_direction=bayes_setup_direction,
+            gap_min_pct=bayes_gap_min_pct,
+            min_relative_volume=bayes_min_relative_volume,
+            volume_lookback=bayes_volume_lookback,
+            min_setup_observations=bayes_min_setup_observations,
+            lookback_days=bayes_lookback_days,
+            prior_mean_pct=bayes_prior_mean_pct,
+            prior_strength=bayes_prior_strength,
+            prior_dof=bayes_prior_dof,
+            loss_threshold_pct=bayes_loss_threshold_pct,
+            kelly_fraction_multiplier=bayes_kelly_fraction_multiplier,
+            kelly_cap=bayes_kelly_cap,
+            seed=bayes_seed,
+            n_draws=bayes_n_draws,
+            max_events=bayes_max_events,
+        )
+    except ValidationError as exc:
+        raise _params_error(exc) from exc
+
+
+def control_chart_params(
+    spc_series: Literal["returns", "price"] = Query("returns", description="Charted variable; 'price' is non-stationary (see limitations)"),
+    spc_return_type: Literal["log", "simple"] = Query("log", description="Return definition when spc_series=returns"),
+    spc_window: int = Query(60, ge=20, le=500, description="Trailing baseline window (bars) for centre line and sigma"),
+    spc_sigma_method: Literal["std", "moving_range"] = Query("std", description="Sigma estimate: sample standard deviation or mean moving range / 1.128"),
+    spc_rules: str = Query("1,2,3,4,5,6,7", description="Comma-separated Nelson rules to evaluate (subset of 1-7)"),
+    spc_recent_bars: int = Query(10, ge=1, le=120, description="Bars considered 'recent' for activeRecent flags"),
+    spc_series_points: int = Query(250, ge=10, le=5000, description="Most recent bars returned in chartData"),
+    spc_max_events: int = Query(50, ge=0, le=500, description="Most recent rule episodes returned"),
+) -> ControlChartParams:
+    try:
+        return ControlChartParams(
+            series=spc_series,
+            return_type=spc_return_type,
+            window=spc_window,
+            sigma_method=spc_sigma_method,
+            rules=spc_rules,
+            recent_bars=spc_recent_bars,
+            series_points=spc_series_points,
+            max_events=spc_max_events,
+        )
+    except ValidationError as exc:
+        raise _params_error(exc) from exc
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -286,10 +383,16 @@ def randomized_simulation_params(
     response_model=ApiResponse[TechnicalSet3Response],
 )
 async def get_technical_set3(
-    symbol: str, strategies: StrategiesQuery = None, db: AsyncSession = Depends(get_db)
+    symbol: str,
+    strategies: StrategiesQuery = None,
+    rsi_macd: RsiMacdParams = Depends(rsi_macd_params),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Set 3 technical strategies (indicators, price action, trend)."""
-    return await _run_category("technical", symbol, db, strategies)
+    """Set 3 technical strategies (indicators, price action, trend). The RSI / MACD
+    parameters above apply to ``rsi_macd_strategy``."""
+    return await _run_category(
+        "technical", symbol, db, strategies, {"rsi_macd_strategy": rsi_macd}
+    )
 
 
 @router.get(
@@ -300,16 +403,23 @@ async def get_quantitative_set3(
     symbol: str,
     strategies: StrategiesQuery = None,
     sim: RandomizedSimulationParams = Depends(randomized_simulation_params),
+    bayes: BayesianParams = Depends(bayesian_params),
+    spc: ControlChartParams = Depends(control_chart_params),
     db: AsyncSession = Depends(get_db),
 ):
     """Set 3 quantitative strategies, incl. the Randomized Investment Simulation
-    (parameters above apply to ``randomized_investment_simulation``)."""
+    (unprefixed parameters), the Bayesian Return and Risk Model (``bayes_*``) and the
+    Statistical Control Chart Strategy (``spc_*``)."""
     return await _run_category(
         "quantitative",
         symbol,
         db,
         strategies,
-        {"randomized_investment_simulation": sim},
+        {
+            "randomized_investment_simulation": sim,
+            "bayesian_return_risk_model": bayes,
+            "statistical_control_chart_strategy": spc,
+        },
     )
 
 

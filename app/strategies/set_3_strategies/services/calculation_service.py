@@ -519,3 +519,110 @@ def fit_garch(returns_pct: np.ndarray, model: GarchKind = "gjr") -> GarchFit:
         bic=k * math.log(n) - 2 * ll, n_obs=n, converged=conv, iterations=iters,
         mean_pct=mean, unconditional_variance=var, conditional_variance=sig2,
     )
+
+
+# ---------------------------------------------------------------------------
+# Student's t distribution (numpy / math only - no scipy)
+#
+# Used by the Bayesian return & risk model: with a Normal-Inverse-Gamma prior
+# the posterior of the mean and the posterior predictive distribution of a new
+# observation are both Student-t, so quantiles, tail probabilities and expected
+# shortfall are available in closed form (no sampling noise).
+# ---------------------------------------------------------------------------
+
+
+def _betacf(a: float, b: float, x: float, max_iter: int = 400, eps: float = 3e-16) -> float:
+    """Continued fraction for the incomplete beta function (modified Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def betainc_reg(a: float, b: float, x: float) -> float:
+    """Regularised incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = (
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log1p(-x)
+    )
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_pdf(x: float, df: float) -> float:
+    """Density of the standard Student-t distribution."""
+    log_c = math.lgamma((df + 1.0) / 2.0) - math.lgamma(df / 2.0) - 0.5 * math.log(df * math.pi)
+    return math.exp(log_c - (df + 1.0) / 2.0 * math.log1p(x * x / df))
+
+
+def student_t_cdf(x: float, df: float) -> float:
+    """P(T <= x) for the standard Student-t distribution."""
+    if x == 0.0:
+        return 0.5
+    x2 = x * x
+    if x2 < df:  # central region: use the "inside" form for accuracy
+        inside = betainc_reg(0.5, df / 2.0, x2 / (df + x2))  # P(|T| < |x|)
+        return 0.5 + math.copysign(0.5 * inside, x)
+    tail = 0.5 * betainc_reg(df / 2.0, 0.5, df / (df + x2))  # P(T > |x|)
+    return tail if x < 0 else 1.0 - tail
+
+
+def student_t_ppf(p: float, df: float) -> float:
+    """Quantile function of the standard Student-t distribution (0 < p < 1)."""
+    if not 0.0 < p < 1.0:
+        raise ValueError("p must be strictly between 0 and 1")
+    if p == 0.5:
+        return 0.0
+    if p < 0.5:
+        return -student_t_ppf(1.0 - p, df)
+    lo, hi = 0.0, 1.0
+    while student_t_cdf(hi, df) < p:
+        lo, hi = hi, hi * 2.0
+        if hi > 1e12:
+            break
+    for _ in range(200):  # bisection: robust, ~1e-15 relative accuracy
+        mid = 0.5 * (lo + hi)
+        if student_t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-14 * max(1.0, abs(hi)):
+            break
+    return 0.5 * (lo + hi)
+
+
+def student_t_lower_tail_mean(alpha: float, df: float) -> float:
+    """E[T | T <= q_alpha] for the standard Student-t (requires df > 1).
+
+    Closed form: -(f(q) / alpha) * (df + q^2) / (df - 1), q = t_alpha.
+    """
+    if df <= 1.0:
+        raise ValueError("df must be > 1 for a finite tail expectation")
+    q = student_t_ppf(alpha, df)
+    return -(student_t_pdf(q, df) / alpha) * (df + q * q) / (df - 1.0)

@@ -206,17 +206,520 @@ class RandomizedInvestmentSimulation(CamelModel):
 
 
 # ---------------------------------------------------------------------------
+# Shared pieces for the article-based Set 3 strategies / models
+#   rsi_macd_strategy                 (technical)
+#   bayesian_return_risk_model        (quantitative)
+#   statistical_control_chart_strategy(quantitative)
+# Every result carries its own assumptions / limitations so the frontend can
+# show "what was assumed" separately from "what was calculated".
+# ---------------------------------------------------------------------------
+
+ANALYTICAL_DISCLAIMER = (
+    "Analytical description of historical data only - not a trading signal, "
+    "an automated order or an investment recommendation. Past patterns do not "
+    "predict future returns."
+)
+
+
+class Set3Interpretation(CamelModel):
+    summary: str
+    points: list[str] = []
+    classification: str | None = None
+    disclaimer: str = ANALYTICAL_DISCLAIMER
+
+
+class Set3AnalysisBase(CamelModel):
+    """Identity / explanation fields shared by the article-based results."""
+
+    strategy_id: str
+    name: str
+    subcategory: str
+    symbol: str
+    description: str
+    calculation_version: str
+    # "partial" = some blocks could not be computed (reasons in warnings)
+    calculation_status: Literal["ok", "partial"] = "ok"
+    interpretation: Set3Interpretation | None = None
+    assumptions: list[str] = []
+    limitations: list[str] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+
+
+# ---------------------------------------------------------------------------
+# RSI-MACD Strategy (Technical)
+# ---------------------------------------------------------------------------
+
+
+class RsiMacdParams(CamelModel):
+    """Validated parameters (built from query params by the router)."""
+
+    rsi_period: int = Field(14, ge=2, le=100)
+    rsi_oversold: float = Field(30.0, gt=0, lt=50)
+    rsi_overbought: float = Field(70.0, gt=50, lt=100)
+    macd_fast: int = Field(12, ge=2, le=100)
+    macd_slow: int = Field(26, ge=3, le=250)
+    macd_signal: int = Field(9, ge=2, le=100)
+    # Most recent bars returned in chartData / signals.
+    series_points: int = Field(250, ge=10, le=5000)
+
+    @model_validator(mode="after")
+    def _validate(self) -> "RsiMacdParams":
+        if self.macd_fast >= self.macd_slow:
+            raise ValueError("macd_fast must be smaller than macd_slow")
+        if self.rsi_oversold >= self.rsi_overbought:
+            raise ValueError("rsi_oversold must be smaller than rsi_overbought")
+        return self
+
+
+class RsiMacdParameters(CamelModel):
+    """Parameters actually used + fixed methodology."""
+
+    rsi_period: int
+    rsi_oversold: float
+    rsi_overbought: float
+    macd_fast: int
+    macd_slow: int
+    macd_signal: int
+    series_points: int
+    price_basis: str
+    rsi_method: str
+    macd_method: str
+
+
+class RsiMacdRules(CamelModel):
+    buy: str
+    sell: str
+    none: str
+
+
+class RsiMacdCondition(CamelModel):
+    id: str
+    label: str
+    met: bool
+    value: float
+    threshold: float | None = None
+
+
+class RsiMacdCurrent(CamelModel):
+    date: str
+    price: float
+    rsi: float
+    macd: float
+    macd_signal: float
+    histogram: float
+    rsi_state: Literal["oversold", "overbought", "neutral"]
+    macd_state: Literal["above_signal", "below_signal", "equal"]
+    signal: Literal["buy", "sell", "none"]
+    buy_conditions: list[RsiMacdCondition]
+    sell_conditions: list[RsiMacdCondition]
+    bars_since_last_buy: int | None = None
+    bars_since_last_sell: int | None = None
+
+
+class RsiMacdSignalEvent(CamelModel):
+    """First bar of an episode in which a rule's conditions held."""
+
+    date: str
+    signal: Literal["buy", "sell"]
+    price: float
+    rsi: float
+    macd: float
+    macd_signal: float
+    consecutive_bars: int
+
+
+class RsiMacdSummary(CamelModel):
+    bars_evaluated: int
+    first_date: str
+    last_date: str
+    buy_signal_bars: int
+    sell_signal_bars: int
+    buy_episodes: int
+    sell_episodes: int
+    rsi_oversold_bars: int
+    rsi_overbought_bars: int
+    macd_above_signal_bars: int
+    macd_below_signal_bars: int
+    last_buy_date: str | None = None
+    last_sell_date: str | None = None
+
+
+class RsiMacdOutcome(CamelModel):
+    """Descriptive forward price change after the first bar of each episode."""
+
+    signal: Literal["buy", "sell"]
+    horizon_bars: int
+    observations: int
+    mean_return_pct: float | None = None
+    median_return_pct: float | None = None
+    positive_share_pct: float | None = None
+
+
+class RsiMacdChartPoint(CamelModel):
+    date: str
+    price: float
+    rsi: float | None = None
+    macd: float | None = None
+    macd_signal: float | None = None
+    histogram: float | None = None
+    signal: Literal["buy", "sell"] | None = None
+
+
+class RsiMacdResult(Set3AnalysisBase):
+    category: Literal["technical"] = "technical"
+    parameters: RsiMacdParameters
+    rules: RsiMacdRules
+    current: RsiMacdCurrent
+    summary: RsiMacdSummary
+    signals: list[RsiMacdSignalEvent]
+    historical_outcomes: list[RsiMacdOutcome]
+    chart_data: list[RsiMacdChartPoint]
+
+
+# ---------------------------------------------------------------------------
+# Bayesian Return & Risk Model (Quantitative)
+# ---------------------------------------------------------------------------
+
+
+class BayesianParams(CamelModel):
+    """Validated parameters (built from query params by the router)."""
+
+    # --- setup definition (daily bars) ---
+    horizon_days: int = Field(1, ge=1, le=20)
+    setup_direction: Literal["up", "down", "any"] = "up"
+    gap_min_pct: float = Field(0.5, ge=0, le=20)
+    min_relative_volume: float = Field(1.5, ge=0, le=20)
+    volume_lookback: int = Field(20, ge=5, le=250)
+    min_setup_observations: int = Field(20, ge=5, le=1000)
+    # Calendar-day window ending at the newest price; None = all stored history.
+    lookback_days: int | None = Field(None, ge=90, le=36_500)
+    # --- prior (Normal-Inverse-Gamma), in percent units ---
+    prior_mean_pct: float = Field(0.0, ge=-5, le=5)
+    prior_strength: float = Field(1.0, gt=0, le=100)  # kappa0 (pseudo-observations)
+    prior_dof: float = Field(4.0, ge=3, le=100)  # nu0
+    # --- risk / sizing metrics ---
+    loss_threshold_pct: float = Field(1.0, gt=0, le=50)
+    kelly_fraction_multiplier: float = Field(0.5, gt=0, le=1)
+    kelly_cap: float = Field(1.0, gt=0, le=1)
+    # --- reproducibility of the (only) Monte-Carlo step ---
+    seed: int = Field(42, ge=0, le=2**31 - 1)
+    n_draws: int = Field(20_000, ge=1_000, le=200_000)
+    max_events: int = Field(50, ge=0, le=500)
+
+
+class BayesianSetupDefinition(CamelModel):
+    direction: str
+    gap_min_pct: float
+    min_relative_volume: float
+    volume_lookback: int
+    horizon_days: int
+    condition: str
+    entry_timing: str
+    outcome_definition: str
+    sampling: str
+
+
+class BayesianSample(CamelModel):
+    """Empirical (data-derived) statistics of the outcome sample, in %."""
+
+    observations: int
+    mean_pct: float | None = None
+    std_pct: float | None = None
+    median_pct: float | None = None
+    min_pct: float | None = None
+    max_pct: float | None = None
+    skewness: float | None = None
+    excess_kurtosis: float | None = None
+    positive_share_pct: float | None = None
+    empirical_var95_pct: float | None = None
+    empirical_es95_pct: float | None = None
+
+
+class BayesianPrior(CamelModel):
+    """ASSUMPTION block - these are inputs, not results."""
+
+    mean_pct: float
+    strength_kappa0: float
+    dof_nu0: float
+    scale_sigma0_pct: float
+    scale_source: str
+
+
+class BayesianPosterior(CamelModel):
+    """Posterior of the mean outcome mu (Student-t) and of sigma."""
+
+    mean_pct: float
+    mean_lower90_pct: float
+    mean_upper90_pct: float
+    prob_mean_positive: float
+    sigma_pct: float
+    kappa_n: float
+    dof_nu_n: float
+
+
+class BayesianPredictive(CamelModel):
+    """Posterior predictive distribution of ONE new outcome (Student-t), in %."""
+
+    location_pct: float
+    scale_pct: float
+    dof: float
+    mean_pct: float
+    std_pct: float
+    p05_pct: float
+    p25_pct: float
+    p50_pct: float
+    p75_pct: float
+    p95_pct: float
+    prob_gain: float
+    prob_loss: float
+    loss_threshold_pct: float
+    prob_loss_beyond_threshold: float
+    var95_pct: float
+    es95_pct: float
+
+
+class BayesianDistribution(CamelModel):
+    label: str
+    sample: BayesianSample
+    prior: BayesianPrior
+    posterior: BayesianPosterior | None = None
+    predictive: BayesianPredictive | None = None
+    sample_adequate: bool
+    note: str | None = None
+
+
+class BayesianComparison(CamelModel):
+    prob_setup_mean_exceeds_baseline: float
+    mean_difference_median_pct: float
+    mean_difference_lower90_pct: float
+    mean_difference_upper90_pct: float
+    method: str
+
+
+class BayesianKelly(CamelModel):
+    """Analytical position-sizing METRIC - not an order / execution instruction."""
+
+    applicable: bool
+    reason: str | None = None
+    formula: str
+    full_kelly_fraction: float | None = None
+    posterior_p05: float | None = None
+    posterior_p50: float | None = None
+    posterior_p95: float | None = None
+    prob_positive_edge: float | None = None
+    fraction_multiplier: float
+    cap: float
+    uncertainty_adjusted_fraction: float | None = None
+    safeguards: list[str]
+
+
+class BayesianPdfPoint(CamelModel):
+    x: float
+    setup: float | None = None
+    baseline: float
+
+
+class BayesianHistogramBin(CamelModel):
+    x_start: float
+    x_end: float
+    setup_density: float | None = None
+    baseline_density: float
+
+
+class BayesianSetupEvent(CamelModel):
+    date: str
+    gap_pct: float
+    relative_volume: float
+    forward_return_pct: float | None = None
+
+
+class BayesianCurrent(CamelModel):
+    date: str
+    gap_pct: float | None = None
+    relative_volume: float | None = None
+    setup_active: bool | None = None
+    note: str | None = None
+
+
+class BayesianParameters(CamelModel):
+    horizon_days: int
+    setup_direction: str
+    gap_min_pct: float
+    min_relative_volume: float
+    volume_lookback: int
+    min_setup_observations: int
+    lookback_days: int | None = None
+    prior_mean_pct: float
+    prior_strength: float
+    prior_dof: float
+    loss_threshold_pct: float
+    kelly_fraction_multiplier: float
+    kelly_cap: float
+    seed: int
+    n_draws: int
+    reproducible: bool
+    price_basis: str
+    monte_carlo_used_for: list[str]
+
+
+class BayesianPeriod(CamelModel):
+    start_date: str
+    end_date: str
+    bars: int
+
+
+class BayesianReturnRiskResult(Set3AnalysisBase):
+    category: Literal["quantitative"] = "quantitative"
+    parameters: BayesianParameters
+    setup: BayesianSetupDefinition
+    period: BayesianPeriod
+    current: BayesianCurrent
+    baseline: BayesianDistribution
+    conditional: BayesianDistribution | None = None
+    comparison: BayesianComparison | None = None
+    kelly: BayesianKelly | None = None
+    # x in % return; densities are per 1 % (comparable between series)
+    predictive_pdf_chart: list[BayesianPdfPoint] = []
+    mean_posterior_pdf_chart: list[BayesianPdfPoint] = []
+    empirical_histogram: list[BayesianHistogramBin] = []
+    recent_events: list[BayesianSetupEvent] = []
+
+
+# ---------------------------------------------------------------------------
+# Statistical Control Chart Strategy (Quantitative)
+# ---------------------------------------------------------------------------
+
+
+class ControlChartParams(CamelModel):
+    """Validated parameters (built from query params by the router)."""
+
+    series: Literal["returns", "price"] = "returns"
+    return_type: Literal["log", "simple"] = "log"
+    window: int = Field(60, ge=20, le=500)
+    sigma_method: Literal["std", "moving_range"] = "std"
+    rules: str = "1,2,3,4,5,6,7"  # comma-separated subset of 1..7
+    recent_bars: int = Field(10, ge=1, le=120)
+    series_points: int = Field(250, ge=10, le=5000)
+    max_events: int = Field(50, ge=0, le=500)
+
+    @model_validator(mode="after")
+    def _validate(self) -> "ControlChartParams":
+        try:
+            ids = sorted({int(p) for p in self.rules.split(",") if p.strip()})
+        except ValueError as exc:
+            raise ValueError("rules must be a comma-separated list of integers 1-7") from exc
+        if not ids or any(i < 1 or i > 7 for i in ids):
+            raise ValueError("rules must be a non-empty subset of 1,2,3,4,5,6,7")
+        self.rules = ",".join(str(i) for i in ids)
+        return self
+
+
+class ControlChartParameters(CamelModel):
+    series: str
+    return_type: str | None = None
+    window: int
+    sigma_method: str
+    rules_enabled: list[int]
+    recent_bars: int
+    series_points: int
+    baseline: str
+    value_unit: str
+
+
+class ControlChartRule(CamelModel):
+    id: int
+    name: str
+    definition: str
+    direction_meaning: str
+    enabled: bool
+    trigger_bars: int
+    episodes: int
+    trigger_rate_pct: float | None = None
+    # Share of bars flagged when the series is iid N(0,1) with KNOWN centre
+    # and sigma (seeded simulation) - the benchmark for "unusual".
+    nominal_rate_pct: float | None = None
+    last_triggered_date: str | None = None
+    active_now: bool
+    active_recent: bool
+
+
+class ControlChartEvent(CamelModel):
+    """First bar of a rule episode."""
+
+    date: str
+    rule: int
+    rule_name: str
+    direction: Literal["above", "below", "up", "down", "none"]
+    value: float
+    z_score: float | None = None
+
+
+class ControlChartCurrent(CamelModel):
+    date: str
+    value: float
+    center: float | None = None
+    sigma: float | None = None
+    upper_control_limit: float | None = None
+    lower_control_limit: float | None = None
+    z_score: float | None = None
+    zone: str | None = None
+    state: Literal[
+        "in_control", "out_of_control_above", "out_of_control_below", "out_of_control_other"
+    ]
+    active_rules: list[int]
+    recent_rules: list[int]
+
+
+class ControlChartAssumptionChecks(CamelModel):
+    observations: int
+    lag1_autocorrelation: float | None = None
+    autocorrelation_significant: bool | None = None
+    skewness: float | None = None
+    excess_kurtosis: float | None = None
+    beyond_3sigma_rate_pct: float | None = None
+    nominal_beyond_3sigma_rate_pct: float | None = None
+    stationarity_note: str
+
+
+class ControlChartPoint(CamelModel):
+    date: str
+    value: float
+    center: float | None = None
+    upper_control_limit: float | None = None
+    lower_control_limit: float | None = None
+    upper_2sigma: float | None = None
+    lower_2sigma: float | None = None
+    upper_1sigma: float | None = None
+    lower_1sigma: float | None = None
+    z_score: float | None = None
+    rules: list[int] = []
+
+
+class ControlChartResult(Set3AnalysisBase):
+    category: Literal["quantitative"] = "quantitative"
+    parameters: ControlChartParameters
+    rules: list[ControlChartRule]
+    current: ControlChartCurrent
+    assumption_checks: ControlChartAssumptionChecks
+    events: list[ControlChartEvent]
+    chart_data: list[ControlChartPoint]
+
+
+# ---------------------------------------------------------------------------
 # Per-category ``strategies`` containers
 #   one optional field per registered strategy; field name == registry key
 # ---------------------------------------------------------------------------
 
 
 class TechnicalSet3Strategies(CamelModel):
-    pass
+    rsi_macd_strategy: RsiMacdResult | None = None
 
 
 class QuantitativeSet3Strategies(CamelModel):
     randomized_investment_simulation: RandomizedInvestmentSimulation | None = None
+    bayesian_return_risk_model: BayesianReturnRiskResult | None = None
+    statistical_control_chart_strategy: ControlChartResult | None = None
 
 
 class RegimeSet3Strategies(CamelModel):
