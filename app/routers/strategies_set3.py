@@ -3,11 +3,15 @@ Additive Set 3 quantitative ETF strategies.
 
     GET /api/etfs/{symbol}/strategies/quantitative_set3
 
-Adds two strategies next to the existing ``randomized_investment_simulation``:
+Adds strategies next to the existing ``randomized_investment_simulation``:
 
     asymmetric_volatility_persistence   (Quantitative -> Risk Management)
     fed_model_relative_valuation        (Quantitative -> Asset Allocation /
                                          Relative Valuation)
+    bayesian_return_risk_model          (Quantitative -> Bayesian Return & Risk;
+                                         registry strategy, ``bayes_*`` params)
+    statistical_control_chart_strategy  (Quantitative -> Statistical Process
+                                         Control; registry strategy, ``spc_*`` params)
 
 HOW THIS COEXISTS WITH app/routers/strategy_set3.py
 The repository's registry-based Set 3 router already serves this exact path
@@ -17,7 +21,10 @@ without editing existing files, which this delivery must not do. So this router
 is included BEFORE the registry router in app/main.py and answers the
 quantitative path with a strict superset: the same envelope, the unchanged
 ``randomizedInvestmentSimulation`` entry (computed by the existing code, same
-parameters, same cache) plus the two new strategies.
+parameters, same cache) plus the new strategies. The Bayesian and control-chart
+strategies are registered in set_3_strategies/quantitative.py and are executed
+through the registry router's own ``_run_category`` (same loading, caching and
+error handling as the randomized simulation).
 
 Every strategy is computed independently and error-isolated: one failing never
 removes another's result. Cache keys are
@@ -40,9 +47,15 @@ from app.database import get_db
 from app.models import DailyPrice
 from app.routers import strategy_set3 as registry_router
 from app.routers.deps import resolve_meta
-from app.routers.strategy_set3 import randomized_simulation_params
+from app.routers.strategy_set3 import (
+    bayesian_params,
+    control_chart_params,
+    randomized_simulation_params,
+)
 from app.schemas.common import ApiResponse
 from app.schemas.strategies_set3 import (
+    BAYESIAN_STRATEGY_ID,
+    CONTROL_CHART_STRATEGY_ID,
     QUANTITATIVE_SET3_STRATEGY_KEYS,
     RANDOMIZED_STRATEGY_ID,
     AsymmetricVolatilityParams,
@@ -50,8 +63,17 @@ from app.schemas.strategies_set3 import (
     QuantitativeSet3ExtendedResponse,
     QuantitativeSet3ExtendedStrategies,
 )
-from app.schemas.strategy_set3 import RandomizedSimulationParams, Set3StrategyInfo
+from app.schemas.strategy_set3 import (
+    BayesianParams,
+    ControlChartParams,
+    RandomizedSimulationParams,
+    Set3StrategyInfo,
+)
 from app.strategies.set_3_strategies.base import run_isolated
+from app.strategies.set_3_strategies.quantitative import (
+    BAYES_NAME,
+    SPC_NAME,
+)
 from app.strategies.set_3_strategies.quantitative_models import (
     asymmetric_volatility_persistence as avp,
 )
@@ -79,7 +101,11 @@ _TITLES = {
     RANDOMIZED_STRATEGY_ID: "Randomized Investment Simulation (Antifragility Experiment)",
     AVP_STRATEGY_ID: avp.DESCRIPTOR.name,
     FED_STRATEGY_ID: fed.DESCRIPTOR.name,
+    BAYESIAN_STRATEGY_ID: BAYES_NAME,
+    CONTROL_CHART_STRATEGY_ID: SPC_NAME,
 }
+# Strategies implemented in the registry module set_3_strategies/quantitative.py
+REGISTRY_STRATEGY_IDS = (BAYESIAN_STRATEGY_ID, CONTROL_CHART_STRATEGY_ID)
 
 StrategiesQuery = Annotated[
     str | None,
@@ -277,6 +303,25 @@ async def _run_randomized(
     return resp.data.strategies.randomized_investment_simulation, reason
 
 
+async def _run_registry_strategies(
+    db: AsyncSession, symbol: str, keys: list[str], params_by_key: dict[str, object]
+) -> tuple[dict[str, object | None], dict[str, str]]:
+    """Run registry-based strategies through the EXISTING registry router flow
+    (price loading, Set 3 cache, per-strategy error isolation)."""
+    try:
+        resp = await registry_router._run_category(  # noqa: SLF001 - reuse, don't fork
+            CATEGORY, symbol, db, ",".join(keys), params_by_key
+        )
+    except HTTPException as exc:
+        return {k: None for k in keys}, {k: str(exc.detail) for k in keys}
+    except Exception:  # noqa: BLE001 - isolation boundary
+        logger.exception("Set 3 registry strategies %s failed for %s", keys, symbol)
+        msg = "Computation failed; please try again later."
+        return {k: None for k in keys}, {k: msg for k in keys}
+    values = {k: getattr(resp.data.strategies, k) for k in keys}
+    return values, {k: v for k, v in resp.data.unavailable.items() if k in keys}
+
+
 # ---------------------------------------------------------------------------
 # Endpoint
 # ---------------------------------------------------------------------------
@@ -292,10 +337,13 @@ async def get_quantitative_set3_with_articles(
     sim: RandomizedSimulationParams = Depends(randomized_simulation_params),
     avp_p: AsymmetricVolatilityParams = Depends(avp_params),
     fed_p: FedModelParams = Depends(fed_params),
+    bayes_p: BayesianParams = Depends(bayesian_params),
+    spc_p: ControlChartParams = Depends(control_chart_params),
     db: AsyncSession = Depends(get_db),
 ):
     """Set 3 quantitative strategies: Randomized Investment Simulation (existing),
-    Asymmetric Volatility Persistence and Fed Model Relative Valuation (new)."""
+    Asymmetric Volatility Persistence, Fed Model Relative Valuation, Bayesian Return
+    and Risk Model (``bayes_*``) and Statistical Control Chart Strategy (``spc_*``)."""
     meta = resolve_meta(symbol)  # 404 for unknown symbols, as everywhere else
     selected = _select(strategies)
     out = QuantitativeSet3ExtendedStrategies()
@@ -307,6 +355,15 @@ async def get_quantitative_set3_with_articles(
         out.asymmetric_volatility_persistence = await _run_avp(db, meta.symbol, avp_p)
     if FED_STRATEGY_ID in selected:
         out.fed_model_relative_valuation = await _run_fed(db, meta, fed_p)
+    registry_keys = [k for k in REGISTRY_STRATEGY_IDS if k in selected]
+    if registry_keys:
+        values, reasons = await _run_registry_strategies(
+            db, meta.symbol, registry_keys,
+            {BAYESIAN_STRATEGY_ID: bayes_p, CONTROL_CHART_STRATEGY_ID: spc_p},
+        )
+        for k, v in values.items():
+            setattr(out, k, v)
+        unavailable.update(reasons)
     if RANDOMIZED_STRATEGY_ID in selected:
         value, reason = await _run_randomized(db, meta.symbol, sim)
         out.randomized_investment_simulation = value  # type: ignore[assignment]
