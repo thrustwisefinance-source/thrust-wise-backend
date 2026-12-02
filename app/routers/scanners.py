@@ -25,7 +25,12 @@ from app.database import get_db
 from app.scanners import canslim as canslim_engine
 from app.scanners import data as scanner_data
 from app.scanners import universe as scanner_universe
-from app.schemas import ApiResponse, CanslimScannerResponse, StockUniverseListResponse
+from app.schemas import (
+    ApiResponse,
+    CanslimScannerResponse,
+    StockListResponse,
+    StockUniverseListResponse,
+)
 from app.services import cache
 
 logger = logging.getLogger(__name__)
@@ -232,6 +237,66 @@ async def list_universes(db: AsyncSession = Depends(get_db)):
             }
         )
     return ApiResponse(data={"universes": universes})
+
+
+@router.get("/stocks", response_model=ApiResponse[StockListResponse])
+async def list_universe_stocks(
+    universe: str = Query(default="sp500", description="Stock universe key, e.g. 'sp500'."),
+    limit: int = Query(default=100, ge=1, le=500, description="Maximum records returned (max 500)."),
+    offset: int = Query(default=0, ge=0, description="Starting record position."),
+    search: str | None = Query(
+        default=None, max_length=100, description="Case-insensitive match on symbol or company name."
+    ),
+    sector: str | None = Query(
+        default=None, max_length=100, description="Case-insensitive exact sector match."
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    """Shared, scanner-independent constituent listing for a stock universe.
+
+    Reads straight from PostgreSQL (stock_universe_members) with SQL
+    LIMIT/OFFSET, ordered by symbol. No yfinance/EODHD or price/fundamental
+    tables are touched. Pick symbols from here, then send them to any
+    scanner's POST endpoint. `totalStocks` respects `search` and `sector`.
+    """
+    source = scanner_universe.get_universe_source(universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {universe}")
+
+    rows, total = await scanner_universe.list_universe_members_page(
+        db, source.key, limit=limit, offset=offset, search=search, sector=sector
+    )
+
+    data = {
+        "universe": source.key,
+        "universe_label": source.label,
+        "total_stocks": total,
+        "limit": limit,
+        "offset": offset,
+        "has_next": offset + len(rows) < total,
+        "has_previous": offset > 0,
+        "stocks": [
+            {
+                "symbol": r.symbol,
+                "name": r.name,
+                "sector": r.sector,
+                "industry": r.industry,
+                "exchange": r.exchange,
+            }
+            for r in rows
+        ],
+    }
+
+    message = None
+    if total == 0:
+        has_filters = bool((search and search.strip()) or (sector and sector.strip()))
+        message = (
+            "No stocks match the given filters."
+            if has_filters
+            else f"Universe '{source.key}' has not been ingested yet. "
+            "Trigger a refresh via POST /api/admin/scanners/refresh."
+        )
+    return ApiResponse(data=data, message=message)
 
 
 @router.get("/canslim", response_model=ApiResponse[CanslimScannerResponse])

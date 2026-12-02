@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import StockUniverseMember
@@ -87,6 +87,59 @@ async def get_stock_universe(
     )
     rows = (await db.scalars(stmt)).all()
     return list(rows)
+
+
+def _escape_like(term: str) -> str:
+    """Escape LIKE wildcards so user input is matched literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def list_universe_members_page(
+    db: AsyncSession,
+    universe_key: str,
+    *,
+    limit: int,
+    offset: int,
+    search: str | None = None,
+    sector: str | None = None,
+):
+    """One page of active members of `universe_key`, plus the filtered total.
+
+    Lightweight listing query for GET /api/scanners/stocks: selects only
+    the listing columns (not full ORM entities), paginates in SQL with
+    LIMIT/OFFSET, and orders by symbol for deterministic pages. `search`
+    is a case-insensitive substring match on symbol or company name;
+    `sector` is a case-insensitive exact match. Two cheap indexed
+    queries: COUNT(*) with the same filters, then the page.
+    Returns (rows, total).
+    """
+    M = StockUniverseMember
+    conditions = [M.universe == universe_key.lower(), M.is_current.is_(True)]
+
+    if search and search.strip():
+        pattern = f"%{_escape_like(search.strip())}%"
+        conditions.append(
+            or_(
+                M.symbol.ilike(pattern, escape="\\"),
+                M.name.ilike(pattern, escape="\\"),
+            )
+        )
+    if sector and sector.strip():
+        conditions.append(func.lower(M.sector) == sector.strip().lower())
+
+    total = await db.scalar(select(func.count()).select_from(M).where(*conditions)) or 0
+    if total == 0 or offset >= total:
+        return [], total
+
+    stmt = (
+        select(M.symbol, M.name, M.sector, M.industry, M.exchange)
+        .where(*conditions)
+        .order_by(M.symbol.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = (await db.execute(stmt)).all()
+    return rows, total
 
 
 async def refresh_universe(db: AsyncSession, universe_key: str) -> int:

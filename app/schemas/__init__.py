@@ -20,6 +20,8 @@ from app.schemas.scanners import (
     CanslimCriterionResult,
     CanslimScannerResponse,
     CanslimStockResult,
+    StockListItem,
+    StockListResponse,
     StockUniverseInfo,
     StockUniverseListResponse,
 )
@@ -180,6 +182,8 @@ __all__ = [
     "SqueezeMomentumChartPoint",
     "SqueezeMomentumStrategy",
     "StockUniverseInfo",
+    "StockListItem",
+    "StockListResponse",
     "StockUniverseListResponse",
     "StrategyAnalytics",
     "SupertrendConfirmationChartPoint",

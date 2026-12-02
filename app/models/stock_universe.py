@@ -18,7 +18,7 @@ the table silently half-updated with no way to tell old from new.
 
 import datetime
 
-from sqlalchemy import Boolean, DateTime, String, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, Index, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -29,6 +29,16 @@ class StockUniverseMember(Base):
     __table_args__ = (
         UniqueConstraint(
             "universe", "symbol", name="uq_stock_universe_members_universe_symbol"
+        ),
+        # Listing/scan filter (universe + is_current) with symbol ordering served
+        # straight from the index. The older (universe, is_current) index from
+        # migration 0003 is declared too so create_all and Alembic agree.
+        Index("ix_stock_universe_members_universe_current", "universe", "is_current"),
+        Index(
+            "ix_stock_universe_members_listing",
+            "universe",
+            "is_current",
+            "symbol",
         ),
     )
 

@@ -109,3 +109,34 @@ class StockUniverseInfo(CamelModel):
 
 class StockUniverseListResponse(CamelModel):
     universes: list[StockUniverseInfo]
+
+
+class StockListItem(CamelModel):
+    """One universe constituent as stored in stock_universe_members.
+
+    `name`, `sector` and `industry` are nullable in the database and are
+    returned as null when missing — never inferred or invented.
+    """
+
+    symbol: str
+    name: str | None = None
+    sector: str | None = None
+    industry: str | None = None
+    exchange: str
+
+
+class StockListResponse(CamelModel):
+    """Payload for GET /api/scanners/stocks (shared by every scanner set).
+
+    `total_stocks` is the count matching the active filters (universe,
+    search, sector), not the page size.
+    """
+
+    universe: str
+    universe_label: str
+    total_stocks: int
+    limit: int
+    offset: int
+    has_next: bool
+    has_previous: bool
+    stocks: list[StockListItem]
