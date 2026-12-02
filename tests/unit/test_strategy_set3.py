@@ -620,6 +620,7 @@ def test_only_additive_routes_were_added_to_the_application():
     assert ORIGINAL_ROUTES <= current, "an original route disappeared"
     added = current - ORIGINAL_ROUTES
     assert added == {
+        ("GET", "/api/scanners/stocks"),  # shared stock-universe listing
         ("GET", "/api/etfs/{symbol}/strategies/technical_set3"),
         ("GET", "/api/etfs/{symbol}/strategies/quantitative_set3"),
         ("GET", "/api/etfs/{symbol}/strategies/regime_set3"),
