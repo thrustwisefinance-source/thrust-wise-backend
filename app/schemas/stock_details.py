@@ -1,10 +1,7 @@
 """
-Response shape for GET /api/scanners/stocks/{symbol} (single-stock details).
-
-Deliberately separate from StockListItem/StockListResponse in
-app.schemas.scanners (the lightweight listing, untouched): the listing stays
-five fields per row, and this heavier payload is only ever built for ONE
-symbol at a time.
+Stock-details response shape, returned by GET /api/scanners/stocks/{symbol}
+and, as the base of app.schemas.scanners.StockListItem, by every row of
+GET /api/scanners/stocks.
 
 Conventions (identical to the rest of the API: CamelModel -> camelCase JSON,
 wrapped in ApiResponse {data, success, message}):
@@ -27,7 +24,14 @@ from app.schemas.common import CamelModel
 
 AvailabilityStatus = Literal["complete", "partial", "unavailable"]
 RefreshStatus = Literal[
-    "not_needed", "refreshed", "refresh_failed", "refresh_scheduled", "cooldown", "disabled"
+    "not_needed",
+    "refreshed",
+    "refresh_failed",
+    "refresh_scheduled",
+    "cooldown",
+    "disabled",
+    # listing only: needs a refresh but the background queue is full
+    "deferred",
 ]
 
 

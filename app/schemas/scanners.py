@@ -12,6 +12,7 @@ for the full CANSLIM-letter-by-letter methodology mapping.
 """
 
 from app.schemas.common import CamelModel
+from app.schemas.stock_details import StockDetailsResponse
 
 
 class CanslimCriterionResult(CamelModel):
@@ -111,14 +112,17 @@ class StockUniverseListResponse(CamelModel):
     universes: list[StockUniverseInfo]
 
 
-class StockListItem(CamelModel):
-    """One universe constituent as stored in stock_universe_members.
+class StockListItem(StockDetailsResponse):
+    """One universe constituent: the full stock details plus the original
+    listing fields.
 
-    `name`, `sector` and `industry` are nullable in the database and are
-    returned as null when missing — never inferred or invented.
+    `name`, `sector`, `industry` and `exchange` stay exactly as stored in
+    stock_universe_members (they are what `search` and `sector` filter on).
+    `companyProfile` prefers the provider's values, so the two can differ
+    (e.g. "Information Technology" vs "Technology"). Missing values are null,
+    never inferred or invented.
     """
 
-    symbol: str
     name: str | None = None
     sector: str | None = None
     industry: str | None = None

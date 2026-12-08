@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     stock_details_refresh_cooldown_minutes: int = 15
     # Upper bound on an awaited on-demand refresh.
     stock_details_refresh_timeout_seconds: int = 25
+    # GET /api/scanners/stocks: symbols refreshed at once in the background,
+    # and how many more may wait for a worker (per process).
+    stock_list_refresh_concurrency: int = 2
+    stock_list_refresh_max_pending: int = 50
     # Set 3 scanner: how old (hours) stored fundamentals may be before the
     # scanner re-fetches them live, and how many calendar days old the last
     # stored daily bar may be before prices are re-fetched live.

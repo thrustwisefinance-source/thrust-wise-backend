@@ -21,6 +21,7 @@ from app.database import Base, get_db
 from app.exceptions import register_exception_handlers
 from app.models import StockUniverseMember
 from app.routers import scanners
+from app.scanners import stock_details_service
 
 N_ACTIVE = 503
 SECTORS = ["Information Technology", "Health Care", "Financials"]
@@ -81,6 +82,8 @@ def client(session_factory, monkeypatch):
             yield s
 
     app.dependency_overrides[get_db] = _db
+    # these tests cover paging/filtering; refresh scheduling is tested in test_scanner_stocks_details
+    monkeypatch.setattr(stock_details_service.settings, "stock_details_on_demand_refresh", False)
 
     def _blocked(*a, **k):
         raise AssertionError("network access attempted")
@@ -112,10 +115,10 @@ def test_default_first_page(client):
     assert r.status_code == 200
     d = r.json()["data"]
     assert (d["universe"], d["universeLabel"]) == ("sp500", "S&P 500")
-    assert (d["limit"], d["offset"]) == (100, 0)
-    assert len(d["stocks"]) == 100
+    assert (d["limit"], d["offset"]) == (25, 0)
+    assert len(d["stocks"]) == 25
     assert d["hasNext"] is True and d["hasPrevious"] is False
-    assert set(d["stocks"][0]) == {"symbol", "name", "sector", "industry", "exchange"}
+    assert {"symbol", "name", "sector", "industry", "exchange", "marketData"} <= set(d["stocks"][0])
     syms = [s["symbol"] for s in d["stocks"]]
     assert syms == sorted(syms)
     assert "OLD" not in syms and "NDQ" not in syms

@@ -4,7 +4,7 @@
 
 | Endpoint | Purpose | Reads |
 |---|---|---|
-| `GET /api/scanners/stocks` | Lightweight, paginated listing (unchanged) | `stock_universe_members` only |
+| `GET /api/scanners/stocks` | Paginated listing with full details per stock (default `limit` 25, max 500) | `stock_universe_members`, `stock_fundamentals_snapshots`, `daily_prices` |
 | `GET /api/scanners/stocks/{symbol}` | Complete available details for one stock | `stock_fundamentals_snapshots`, `daily_prices`, `stock_universe_members` |
 | `POST /api/scanners/quantitative_set3` | Technical-Fundamental Composite Scoring (0-4) | `daily_prices`, `stock_fundamentals_snapshots`; Yahoo only as fallback |
 
@@ -27,7 +27,18 @@
 * `ownership.institutionalHoldersCount` is the length of Yahoo's top-holders table (a lower bound).
 * 404 = symbol in no universe and no snapshot (no provider call is made); 422 = malformed symbol.
 
-## Freshness / refresh strategy
+## Rows of `GET /stocks`
+
+Each `stocks[]` item has the original `symbol`, `name`, `sector`, `industry`, `exchange` (as stored in
+`stock_universe_members`, which is what `search` / `sector` filter on) plus every field of the single-stock
+response. `companyProfile` prefers provider values, so its sector/exchange can differ from the flat ones.
+
+Four SQL queries per request whatever the page size. The response never waits for Yahoo: missing or stale
+symbols are queued and refreshed in the background, `STOCK_LIST_REFRESH_CONCURRENCY` (2) at a time with at
+most `STOCK_LIST_REFRESH_MAX_PENDING` (50) waiting; the rest report `refreshStatus = deferred`. The queue is
+per process. Background refreshes update fundamentals only; `daily_prices` is filled by the nightly/admin refresh.
+
+## Freshness / refresh strategy (`GET /stocks/{symbol}`)
 
 * Fresh snapshot (< `STOCK_DETAILS_TTL_HOURS`, default 24h): served from PostgreSQL, no Yahoo call.
 * Missing snapshot (or one written before migration 0006): one awaited yfinance refresh (bounded by

@@ -30,6 +30,7 @@ from app.schemas import (
     ApiResponse,
     CanslimScannerResponse,
     StockDetailsResponse,
+    StockListItem,
     StockListResponse,
     StockUniverseListResponse,
 )
@@ -38,6 +39,10 @@ from app.services import cache
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/scanners", tags=["scanners"])
+
+# Each listing row carries full stock details (several KB), hence the small
+# default; callers can still ask for up to 500.
+STOCKS_DEFAULT_LIMIT = 25
 
 DATA_SOURCE_LIMITATIONS = [
     (
@@ -244,7 +249,9 @@ async def list_universes(db: AsyncSession = Depends(get_db)):
 @router.get("/stocks", response_model=ApiResponse[StockListResponse])
 async def list_universe_stocks(
     universe: str = Query(default="sp500", description="Stock universe key, e.g. 'sp500'."),
-    limit: int = Query(default=100, ge=1, le=500, description="Maximum records returned (max 500)."),
+    limit: int = Query(
+        default=STOCKS_DEFAULT_LIMIT, ge=1, le=500, description="Maximum records returned (max 500)."
+    ),
     offset: int = Query(default=0, ge=0, description="Starting record position."),
     search: str | None = Query(
         default=None, max_length=100, description="Case-insensitive match on symbol or company name."
@@ -254,12 +261,14 @@ async def list_universe_stocks(
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    """Shared, scanner-independent constituent listing for a stock universe.
+    """Shared, scanner-independent constituent listing for a stock universe,
+    with complete available details for every stock on the page.
 
-    Reads straight from PostgreSQL (stock_universe_members) with SQL
-    LIMIT/OFFSET, ordered by symbol. No yfinance/EODHD or price/fundamental
-    tables are touched. Pick symbols from here, then send them to any
-    scanner's POST endpoint. `totalStocks` respects `search` and `sector`.
+    Reads from PostgreSQL only: stock_universe_members (SQL LIMIT/OFFSET,
+    ordered by symbol), then stock_fundamentals_snapshots and daily_prices in
+    bulk. The response never waits for yfinance; missing or stale
+    fundamentals are refreshed in the background (see
+    `freshness.refreshStatus`). `totalStocks` respects `search` and `sector`.
     """
     source = scanner_universe.get_universe_source(universe)
     if source is None:
@@ -268,6 +277,8 @@ async def list_universe_stocks(
     rows, total = await scanner_universe.list_universe_members_page(
         db, source.key, limit=limit, offset=offset, search=search, sector=sector
     )
+
+    details = await stock_details_service.get_stock_details_bulk(db, source.key, rows)
 
     data = {
         "universe": source.key,
@@ -278,14 +289,10 @@ async def list_universe_stocks(
         "has_next": offset + len(rows) < total,
         "has_previous": offset > 0,
         "stocks": [
-            {
-                "symbol": r.symbol,
-                "name": r.name,
-                "sector": r.sector,
-                "industry": r.industry,
-                "exchange": r.exchange,
-            }
-            for r in rows
+            StockListItem(
+                **dict(d), name=r.name, sector=r.sector, industry=r.industry, exchange=r.exchange
+            )
+            for r, d in zip(rows, details, strict=True)
         ],
     }
 
@@ -307,8 +314,8 @@ async def get_stock_details(symbol: str, db: AsyncSession = Depends(get_db)):
     data, valuation, financials, profitability, balance sheet, ownership and
     dividends, each section with a data-availability indicator.
 
-    Separate from GET /stocks on purpose (that stays a lightweight, paginated
-    listing). Served from PostgreSQL (stock_fundamentals_snapshots +
+    Same sections as each row of GET /stocks, but a missing snapshot is
+    fetched before responding. Served from PostgreSQL (stock_fundamentals_snapshots +
     daily_prices + stock_universe_members); Yahoo Finance (yfinance) is only
     used to fill a missing snapshot or refresh one older than the configured
     TTL - see app.scanners.stock_details_service. Fields the provider did

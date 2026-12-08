@@ -203,6 +203,8 @@ async def session_factory(monkeypatch):
     monkeypatch.setattr(scanner_data, "AsyncSessionLocal", factory)  # refresh_single_symbol writes here
     svc._inflight.clear()
     svc._last_attempt.clear()
+    svc._queue.clear()
+    svc._workers.clear()
     yield factory
     await engine.dispose()
 
@@ -722,24 +724,14 @@ async def test_invalid_symbol_with_near_empty_info_is_a_failure_not_a_snapshot(s
 
 
 # ---------------------------------------------------------------------------
-# Backward compatibility: the listing is unchanged
+# Routing (the listing itself is covered by test_scanner_stocks_details)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_listing_endpoint_is_unchanged_and_still_lightweight(client, session_factory, no_provider):
-    await seed(session_factory, snapshots=[snapshot_kwargs()])
-    r = client.get("/api/scanners/stocks", params={"universe": "sp500", "limit": 2})
-    assert r.status_code == 200
-    d = r.json()["data"]
-    assert set(d) == {"universe", "universeLabel", "totalStocks", "limit", "offset", "hasNext", "hasPrevious", "stocks"}
-    assert set(d["stocks"][0]) == {"symbol", "name", "sector", "industry", "exchange"}
-    assert d["totalStocks"] == 3 and d["hasNext"] is True and d["hasPrevious"] is False
-    assert no_provider == []
-
-
-@pytest.mark.asyncio
-async def test_details_route_does_not_shadow_listing_or_canslim_routes(client, session_factory, no_provider):
+async def test_details_route_does_not_shadow_listing_or_canslim_routes(client, session_factory, no_provider, monkeypatch):
+    monkeypatch.setattr(svc.settings, "stock_details_on_demand_refresh", False)
     await seed(session_factory)
     assert client.get("/api/scanners/stocks").status_code == 200
     assert client.get("/api/scanners/universes").status_code == 200
+    assert no_provider == []

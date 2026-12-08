@@ -1,5 +1,18 @@
 """
-Service behind GET /api/scanners/stocks/{symbol}.
+Service behind GET /api/scanners/stocks (bulk, one page of symbols) and
+GET /api/scanners/stocks/{symbol} (one symbol). Both assemble each stock with
+the same app.scanners.stock_details.build_stock_details.
+
+Bulk path (`get_stock_details_bulk`): one query for every snapshot on the page
+and one for every symbol's recent daily bars - the query count does not grow
+with the page size. It NEVER waits for the provider: missing/stale symbols are
+put on a bounded in-process queue drained by a few background workers
+(stock_list_refresh_concurrency / stock_list_refresh_max_pending); symbols
+that do not fit report refreshStatus="deferred" and are picked up by a later
+request or the nightly refresh.
+
+Single-symbol path
+------------------
 
 Read path (PostgreSQL is the primary source - three small indexed queries, no
 N+1, no Yahoo call in the normal case):
@@ -33,9 +46,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import itertools
 import logging
 import re
 import time
+from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +70,10 @@ PRICE_LOOKBACK_DAYS = 400  # > 365 so the 52-week window is fully covered
 _inflight: dict[str, asyncio.Task] = {}
 # symbol -> time.monotonic() of the last provider attempt in THIS process
 _last_attempt: dict[str, float] = {}
+# Listing refreshes waiting for a worker (insertion-ordered set). Kept apart
+# from _inflight so a single-stock request never waits behind this queue.
+_queue: dict[str, None] = {}
+_workers: set[asyncio.Task] = set()
 
 
 class StockNotFound(Exception):
@@ -94,22 +113,30 @@ async def _load_snapshot(
     return await db.scalar(stmt)
 
 
-async def _load_price_stats(db: AsyncSession, symbol: str, now: datetime.datetime):
+async def _load_price_stats(
+    db: AsyncSession, symbols: list[str], now: datetime.datetime
+) -> dict[str, stock_details.PriceStats | None]:
+    """Price summary per symbol from ONE query over the recent daily bars
+    (never the full history). Symbols with no rows are absent from the result."""
     cutoff = now.date() - datetime.timedelta(days=PRICE_LOOKBACK_DAYS)
     rows = (
         await db.execute(
             select(
+                DailyPrice.symbol,
                 DailyPrice.date,
                 DailyPrice.high,
                 DailyPrice.low,
                 DailyPrice.close,
                 DailyPrice.volume,
             )
-            .where(DailyPrice.symbol == symbol, DailyPrice.date >= cutoff)
-            .order_by(DailyPrice.date.asc())
+            .where(DailyPrice.symbol.in_(symbols), DailyPrice.date >= cutoff)
+            .order_by(DailyPrice.symbol.asc(), DailyPrice.date.asc())
         )
     ).all()
-    return stock_details.compute_price_stats([tuple(r) for r in rows])
+    return {
+        symbol: stock_details.compute_price_stats([tuple(r)[1:] for r in group])
+        for symbol, group in itertools.groupby(rows, key=lambda r: r[0])
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -194,8 +221,82 @@ async def _ensure_fresh(
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Listing refreshes: queued, bounded, never awaited by a request
 # ---------------------------------------------------------------------------
+
+
+async def _drain_queue() -> None:
+    while _queue:
+        symbol = next(iter(_queue))
+        del _queue[symbol]
+        # A single-stock request may have refreshed it while it waited here.
+        if symbol not in _inflight and _cooldown_active(symbol, None, _utcnow()):
+            continue
+        await asyncio.shield(_start_refresh(symbol))
+
+
+def _start_workers() -> None:
+    _workers.difference_update([w for w in _workers if w.done()])
+    free = settings.stock_list_refresh_concurrency - len(_workers)
+    for _ in range(min(free, len(_queue))):
+        _workers.add(asyncio.create_task(_drain_queue()))
+
+
+def _schedule_refresh(
+    symbol: str, snapshot: StockFundamentalsSnapshot | None, now: datetime.datetime
+) -> str:
+    """Non-blocking counterpart of `_ensure_fresh`: returns the refresh_status."""
+    if _needs_refresh(snapshot, now) is None:
+        return "not_needed"
+    if not settings.stock_details_on_demand_refresh:
+        return "disabled"
+    if symbol in _inflight or symbol in _queue:
+        return "refresh_scheduled"
+    if _cooldown_active(symbol, snapshot, now):
+        return "cooldown"
+    if len(_queue) >= settings.stock_list_refresh_max_pending:
+        return "deferred"
+    _queue[symbol] = None
+    return "refresh_scheduled"
+
+
+# ---------------------------------------------------------------------------
+# Public entry points
+# ---------------------------------------------------------------------------
+
+
+async def get_stock_details_bulk(
+    db: AsyncSession, universe: str, members: Sequence
+) -> list[StockDetailsResponse]:
+    """Details for every stock in `members`, in the same order.
+
+    `members` are the page rows already read from stock_universe_members
+    (symbol, name, sector, industry, exchange), so only two more queries run.
+    """
+    if not members:
+        return []
+    now = _utcnow()
+    symbols = [m.symbol for m in members]
+    snapshots = await scanner_data.load_fundamentals_snapshots(db, symbols)
+    price_stats = await _load_price_stats(db, symbols, now)
+
+    results = []
+    for member in members:
+        snapshot = snapshots.get(member.symbol)
+        results.append(
+            stock_details.build_stock_details(
+                symbol=member.symbol,
+                universe=universe,
+                member=member,
+                snapshot=snapshot,
+                price_stats=price_stats.get(member.symbol),
+                now=now,
+                ttl_hours=settings.stock_details_ttl_hours,
+                refresh_status=_schedule_refresh(member.symbol, snapshot, now),
+            )
+        )
+    _start_workers()
+    return results
 
 
 async def get_stock_details(db: AsyncSession, symbol: str) -> StockDetailsResponse:
@@ -207,7 +308,7 @@ async def get_stock_details(db: AsyncSession, symbol: str) -> StockDetailsRespon
         raise StockNotFound(symbol)
 
     snapshot, refresh_status = await _ensure_fresh(db, symbol, snapshot, now)
-    price_stats = await _load_price_stats(db, symbol, now)
+    price_stats = (await _load_price_stats(db, [symbol], now)).get(symbol)
 
     return stock_details.build_stock_details(
         symbol=symbol,
