@@ -21,6 +21,7 @@ from app.database import get_db
 from app.scanners import universe as scanner_universe
 from app.scanners.set_3_scanners.quantitative import technical_fundamental_composite as tfcs
 from app.scanners.set_3_scanners.schemas.quantitative import MAX_SYMBOLS
+from app.scanners.set_3_scanners.services import stock_data_service
 from app.schemas.common import ApiResponse
 from app.schemas.scanners_set3 import (
     QuantitativeScannerSet3Request,
@@ -81,7 +82,20 @@ async def run_quantitative_set3(
             detail=f"At most {MAX_SYMBOLS} symbols can be scanned per request (got {len(symbols)}).",
         )
 
-    data = await tfcs.scan_symbols(symbols, body, universe=universe_key)
+    # PostgreSQL first: one batched read of stored prices + fundamentals for
+    # every symbol; Yahoo is only called per symbol for what is missing or too
+    # old. If the database is unreachable the scan degrades to the previous
+    # live-only behaviour instead of failing.
+    fetcher = None
+    try:
+        fetcher = await stock_data_service.build_db_first_fetcher_for(
+            db, symbols, body.ma_period, body.rsi_period
+        )
+    except Exception:  # noqa: BLE001 - stored data is an optimisation, never a requirement
+        logger.warning("Stored scanner inputs unavailable; falling back to live provider data", exc_info=True)
+        notes.append("Stored price/fundamental data could not be read; all inputs were fetched live.")
+
+    data = await tfcs.scan_symbols(symbols, body, universe=universe_key, fetcher=fetcher)
     data.notes = notes + data.notes
     failed = data.summary.error + data.summary.unavailable
     message = (

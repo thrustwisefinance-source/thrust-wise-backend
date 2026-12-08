@@ -25,6 +25,7 @@ from app.schemas.scanners import (
     StockUniverseInfo,
     StockUniverseListResponse,
 )
+from app.schemas.stock_details import StockDetailsResponse
 from app.schemas.strategy import (
     CandlestickDetection,
     CandlestickPatternRecognitionStrategy,
@@ -181,6 +182,7 @@ __all__ = [
     "SocAvalancheStrategy",
     "SqueezeMomentumChartPoint",
     "SqueezeMomentumStrategy",
+    "StockDetailsResponse",
     "StockUniverseInfo",
     "StockListItem",
     "StockListResponse",

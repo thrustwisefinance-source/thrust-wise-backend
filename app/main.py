@@ -215,6 +215,8 @@ async def api_root():
             "/api/strategies/canslim",
             "/api/scanners/universes",
             "/api/scanners/stocks",
+            "/api/scanners/stocks/{symbol}",
+            "/api/scanners/quantitative_set3",
             "/api/scanners/canslim",
             "/api/scanners/canslim/{symbol}",
             "/api/dashboard",

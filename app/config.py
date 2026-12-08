@@ -50,6 +50,25 @@ class Settings(BaseSettings):
     # re-downloading years of daily bars on every scanner refresh.
     scanner_price_history_years: int = 2
 
+    # --- Stock details (GET /api/scanners/stocks/{symbol}) + Set 3 scanner ---
+    # PostgreSQL is the primary source; Yahoo is only hit to fill a missing
+    # snapshot or refresh one older than this many hours.
+    stock_details_ttl_hours: int = 24
+    # Refresh missing/stale snapshots from yfinance when a details request
+    # finds them (missing -> awaited once; stale -> served, refreshed in the
+    # background). Disable to make the endpoint strictly read-only.
+    stock_details_on_demand_refresh: bool = True
+    # Minimum minutes between provider attempts for one symbol (failures
+    # included), so a bad/rate-limited symbol is never hammered.
+    stock_details_refresh_cooldown_minutes: int = 15
+    # Upper bound on an awaited on-demand refresh.
+    stock_details_refresh_timeout_seconds: int = 25
+    # Set 3 scanner: how old (hours) stored fundamentals may be before the
+    # scanner re-fetches them live, and how many calendar days old the last
+    # stored daily bar may be before prices are re-fetched live.
+    scanner_fundamentals_max_age_hours: int = 72
+    scanner_price_max_age_days: int = 5
+
     # --- Graham growth-valuation formula (strategy `graham_valuation`) ---
     # The AAA corporate bond yield (percent units: 5.1 means 5.1%) has NO
     # data source in this backend (and no new provider is added for it), so

@@ -19,7 +19,7 @@ daily price feed.
 
 import datetime
 
-from sqlalchemy import Date, DateTime, Float, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Date, DateTime, Float, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -31,6 +31,9 @@ class StockFundamentalsSnapshot(Base):
         UniqueConstraint(
             "symbol", name="uq_stock_fundamentals_snapshots_symbol"
         ),
+        # Staleness sweeps / "oldest snapshots first" refresh ordering
+        # (see app.scanners.stock_details and migration 0006).
+        Index("ix_stock_fundamentals_snapshots_fetched_at", "fetched_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -79,6 +82,29 @@ class StockFundamentalsSnapshot(Base):
     # Kept as one serialized field (same precedent as
     # annual_eps_history_json) so provenance travels with each value.
     valuation_inputs_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # --- Stock details + Set 3 scanner inputs (migration 0006) - ADDITIVE ---
+    # Typed copies of the few values the Set 3 quantitative scanner and
+    # future SQL-side screening need (kept as real columns so they can be
+    # filtered/indexed); everything else the stock-details endpoint shows
+    # lives in `details_json`. NULL means "provider had no value" ONLY when
+    # `details_schema_version` is set; on rows written before migration
+    # 0006 (version NULL) it means "never extracted".
+    forward_pe: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_pe: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Yahoo's raw debtToEquity, which is a PERCENTAGE (154.6 == ratio 1.546).
+    debt_to_equity_provider_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Structured profile / market / valuation / financials / profitability /
+    # balance-sheet / ownership / dividends / earnings-history payload with
+    # per-value period + provenance. Shape: app.scanners.stock_details.
+    details_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details_schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Refresh bookkeeping. `fetched_at` only ever moves on a SUCCESSFUL
+    # provider pull; a failed attempt only touches these two columns.
+    last_refresh_attempt_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_refresh_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
 
     # --- Freshness bookkeeping (see module docstring) ---
     fundamental_period: Mapped[str | None] = mapped_column(

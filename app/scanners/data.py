@@ -55,13 +55,13 @@ import math
 from dataclasses import dataclass
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
 from app.models import DailyPrice, StockFundamentalsSnapshot
-from app.scanners import yfinance_client
+from app.scanners import stock_details, yfinance_client
 from app.scanners.canslim import CANSLIM_L_LOOKBACK_TRADING_DAYS, CANSLIM_M_SMA_PERIOD
 from app.services.strategies import _round, to_close_series
 
@@ -416,6 +416,7 @@ async def fetch_and_extract_fundamentals_for_symbol(symbol: str) -> dict | None:
         holders_df,
         balance_sheet_df,
         growth_estimates_df,
+        dividends_series,
     ) = await asyncio.gather(
         yfinance_client.fetch_info(symbol),
         yfinance_client.fetch_earnings_dates(symbol),
@@ -423,9 +424,16 @@ async def fetch_and_extract_fundamentals_for_symbol(symbol: str) -> dict | None:
         yfinance_client.fetch_institutional_holders(symbol),
         yfinance_client.fetch_balance_sheet(symbol),
         yfinance_client.fetch_growth_estimates(symbol),
+        yfinance_client.fetch_dividends(symbol),
     )
 
-    if info is None and earnings_dates_df is None and annual_income_df is None:
+    # Yahoo answers an invalid/delisted ticker with a near-empty info dict
+    # (not None), so "no data" must look at substance, not just None.
+    if (
+        not stock_details.info_has_substance(info)
+        and earnings_dates_df is None
+        and annual_income_df is None
+    ):
         return None
 
     info = info or {}
@@ -479,12 +487,104 @@ async def fetch_and_extract_fundamentals_for_symbol(symbol: str) -> dict | None:
         "valuation_inputs": extract_valuation_inputs(
             info, annual_income_df, balance_sheet_df, growth_estimates_df
         ),
+        # Stock-details payload + typed scanner columns (migration 0006),
+        # built from the SAME fetches above - dividends is the only extra
+        # provider call. Additive - CANSLIM and valuation ignore them.
+        "details": stock_details.extract_stock_details(
+            info,
+            annual_income_df,
+            balance_sheet_df,
+            earnings_dates_df,
+            dividends_series,
+        ),
+        "details_schema_version": stock_details.DETAILS_SCHEMA_VERSION,
+        **stock_details.extract_typed_scanner_columns(info),
     }
 
 
 # ---------------------------------------------------------------------------
 # Fundamentals: per-symbol ingestion (bounded concurrency) + DB read-back
 # ---------------------------------------------------------------------------
+
+
+async def _record_failed_attempt(symbol: str, reason: str) -> None:
+    """Stamp a FAILED provider attempt on an existing snapshot row (if any).
+
+    Only `last_refresh_attempt_at` / `last_refresh_error` change. `fetched_at`
+    is explicitly self-assigned because the column has `onupdate=now()`:
+    without that, ANY UPDATE would silently mark stale data as freshly
+    fetched and the staleness check would never fire again.
+    """
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                update(StockFundamentalsSnapshot)
+                .where(StockFundamentalsSnapshot.symbol == symbol)
+                .values(
+                    last_refresh_attempt_at=datetime.datetime.now(datetime.timezone.utc),
+                    last_refresh_error=reason[:300],
+                    fetched_at=StockFundamentalsSnapshot.fetched_at,
+                )
+            )
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must never mask the real failure
+        logger.warning("Could not record failed refresh for %s: %s", symbol, exc)
+
+
+async def refresh_single_symbol(symbol: str) -> bool:
+    """Fetch one symbol from yfinance and upsert its StockFundamentalsSnapshot.
+
+    The unit of work shared by the bulk refresh below and the stock-details
+    endpoint's on-demand refresh. Opens its OWN short-lived session (an
+    AsyncSession is not safe for concurrent use). Never raises: returns True
+    on success, False on any provider/DB failure (recorded on an existing row
+    via `_record_failed_attempt`; the previous good data is left untouched).
+    """
+    try:
+        fields = await fetch_and_extract_fundamentals_for_symbol(symbol)
+    except Exception as exc:  # noqa: BLE001 - one bad symbol must not stop the rest
+        logger.warning("yfinance failed for %s fundamentals: %s", symbol, exc)
+        await _record_failed_attempt(symbol, f"provider error: {exc}")
+        return False
+
+    if fields is None:
+        logger.warning("%s fundamentals: FAILED (no data returned by yfinance)", symbol)
+        await _record_failed_attempt(symbol, "provider returned no data (invalid/delisted symbol or outage)")
+        return False
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    annual_history = fields.pop("annual_eps_history")
+    fields["annual_eps_history_json"] = json.dumps(annual_history)
+    fields["valuation_inputs_json"] = json.dumps(fields.pop("valuation_inputs"))
+    try:
+        fields["details_json"] = json.dumps(fields.pop("details"), allow_nan=False)
+    except ValueError as exc:  # a NaN/inf slipped through extraction - fail loudly, not silently
+        logger.warning("%s details payload not JSON-safe: %s", symbol, exc)
+        await _record_failed_attempt(symbol, "details payload was not JSON-safe")
+        return False
+    # Explicit (not left to the column's onupdate): a no-op re-fetch must
+    # still move fetched_at, or the TTL check would treat it as stale forever.
+    fields["fetched_at"] = now
+    fields["last_refresh_attempt_at"] = now
+    fields["last_refresh_error"] = None
+
+    try:
+        async with AsyncSessionLocal() as session:
+            existing = await session.scalar(
+                select(StockFundamentalsSnapshot).where(StockFundamentalsSnapshot.symbol == symbol)
+            )
+            if existing:
+                for key, value in fields.items():
+                    setattr(existing, key, value)
+            else:
+                session.add(StockFundamentalsSnapshot(**fields))
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - a DB hiccup on one symbol must not stop the rest
+        logger.warning("DB write failed for %s fundamentals: %s", symbol, exc)
+        return False
+
+    logger.info("%s fundamentals: OK", symbol)
+    return True
 
 
 async def refresh_fundamentals_snapshots(
@@ -494,16 +594,13 @@ async def refresh_fundamentals_snapshots(
 
     No bulk endpoint exists for yfinance (unlike EODHD's
     bulk-fundamentals), so this fetches each symbol independently, with
-    FUNDAMENTALS_CONCURRENCY bounding how many are in flight at once.
-    Each concurrent task opens its OWN short-lived DB session for its
-    write (a SQLAlchemy AsyncSession is not safe for concurrent use from
-    multiple coroutines — same convention as
-    app.scanners.ingestion._refresh_prices_bounded and
-    app.services.ingestion.ingest_all's per-symbol sessions) rather than
-    sharing the caller's `db`.
+    FUNDAMENTALS_CONCURRENCY bounding how many are in flight at once. Each
+    symbol is handled by `refresh_single_symbol` (its OWN short-lived DB
+    session, never the caller's `db` - same convention as
+    app.scanners.ingestion._refresh_prices_bounded).
 
     One bad symbol (no yfinance coverage, transient network error, ...)
-    is logged and skipped — it never aborts the rest of the refresh.
+    is logged and skipped - it never aborts the rest of the refresh.
 
     Returns (succeeded, failed) symbol counts.
     """
@@ -514,44 +611,10 @@ async def refresh_fundamentals_snapshots(
     async def _one(symbol: str) -> None:
         nonlocal succeeded, failed
         async with semaphore:
-            try:
-                fields = await fetch_and_extract_fundamentals_for_symbol(symbol)
-            except Exception as exc:  # noqa: BLE001 — one bad symbol must not stop the rest
-                logger.warning("yfinance failed for %s fundamentals: %s", symbol, exc)
+            if await refresh_single_symbol(symbol):
+                succeeded += 1
+            else:
                 failed += 1
-                return
-
-            if fields is None:
-                logger.warning(
-                    "%s fundamentals: FAILED (no data returned by yfinance)", symbol
-                )
-                failed += 1
-                return
-
-            annual_history = fields.pop("annual_eps_history")
-            fields["annual_eps_history_json"] = json.dumps(annual_history)
-            fields["valuation_inputs_json"] = json.dumps(fields.pop("valuation_inputs"))
-
-            try:
-                async with AsyncSessionLocal() as session:
-                    existing = await session.scalar(
-                        select(StockFundamentalsSnapshot).where(
-                            StockFundamentalsSnapshot.symbol == symbol
-                        )
-                    )
-                    if existing:
-                        for key, value in fields.items():
-                            setattr(existing, key, value)
-                    else:
-                        session.add(StockFundamentalsSnapshot(**fields))
-                    await session.commit()
-            except Exception as exc:  # noqa: BLE001 — a DB hiccup on one symbol must not stop the rest
-                logger.warning("DB write failed for %s fundamentals: %s", symbol, exc)
-                failed += 1
-                return
-
-            logger.info("%s fundamentals: OK", symbol)
-            succeeded += 1
 
     await asyncio.gather(*(_one(s) for s in symbols))
     return succeeded, failed

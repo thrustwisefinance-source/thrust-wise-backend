@@ -621,6 +621,7 @@ def test_only_additive_routes_were_added_to_the_application():
     added = current - ORIGINAL_ROUTES
     assert added == {
         ("GET", "/api/scanners/stocks"),  # shared stock-universe listing
+        ("GET", "/api/scanners/stocks/{symbol}"),  # single-stock details
         ("GET", "/api/etfs/{symbol}/strategies/technical_set3"),
         ("GET", "/api/etfs/{symbol}/strategies/quantitative_set3"),
         ("GET", "/api/etfs/{symbol}/strategies/regime_set3"),

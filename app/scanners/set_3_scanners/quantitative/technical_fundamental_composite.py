@@ -41,7 +41,11 @@ from app.scanners.set_3_scanners.services import (
 
 logger = logging.getLogger(__name__)
 
-CALCULATION_VERSION = "tfcs-1.0.0"
+# 1.1.0: SAME scoring rules and thresholds as 1.0.0. Adds input provenance
+# (database-first), pass/fail explanations and the missing / invalid /
+# not-applicable / failed-calculation labelling to the response. Bumped so
+# cached 1.0.0 entries (which lack those fields) are never served.
+CALCULATION_VERSION = "tfcs-1.1.0"
 DESCRIPTOR = ScannerDescriptor(
     scanner_id=SCANNER_ID,
     name="Technical-Fundamental Composite Scoring",
@@ -63,7 +67,14 @@ NOTES = [
     "(the raw provider value is returned in debtToEquityProviderValue).",
     "RSI uses Wilder smoothing on daily closes. 'RSI below 30' is a separate opportunity "
     "flag and does not change the 0-4 score.",
-    "Prices and fundamentals come from Yahoo Finance via yfinance (free, unofficial source).",
+    "Prices and fundamentals are read from the ingested PostgreSQL data first "
+    "(daily_prices, stock_fundamentals_snapshots) and fetched live from Yahoo Finance via "
+    "yfinance (free, unofficial source) only when stored data is missing or too old; "
+    "each result's dataAvailability.priceSource / fundamentalsSource says which was used.",
+    "Each condition's `dataIssue` separates why it could not be scored: missing (no data), "
+    "invalid (unusable provider value), not_applicable (valid but not comparable, e.g. negative "
+    "earnings) and calculation_failed (indicator undefined). Missing or invalid data is never "
+    "counted as a failed condition.",
 ]
 
 Fetcher = Callable[[str, int, int], Awaitable[stock_data_service.StockInputs]]
@@ -116,6 +127,11 @@ async def analyze_symbol(
             params,
             debt_to_equity_provider_value=inputs.debt_to_equity_provider_value,
             extra_messages=inputs.messages,
+            forward_pe_issue=inputs.forward_pe_issue,
+            debt_to_equity_issue=inputs.debt_to_equity_issue,
+            price_source=inputs.price_source,
+            fundamentals_source=inputs.fundamentals_source,
+            fundamentals_as_of=inputs.fundamentals_as_of,
         )
         if use_cache and result.calculation_status in ("complete", "partial"):
             ttl = (
@@ -158,6 +174,16 @@ async def scan_symbols(
         score_distribution={str(k): dist.get(str(k), 0) for k in range(5)},
         rsi_opportunity_count=sum(
             1 for r in results if r.rsi_opportunity and r.rsi_opportunity.flagged
+        ),
+        price_source_counts=dict(
+            Counter(r.data_availability.price_source for r in results if r.data_availability.price_source)
+        ),
+        fundamentals_source_counts=dict(
+            Counter(
+                r.data_availability.fundamentals_source
+                for r in results
+                if r.data_availability.fundamentals_source
+            )
         ),
     )
     return ScannerResponse(

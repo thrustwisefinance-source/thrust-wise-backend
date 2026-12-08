@@ -24,10 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.scanners import canslim as canslim_engine
 from app.scanners import data as scanner_data
+from app.scanners import stock_details_service
 from app.scanners import universe as scanner_universe
 from app.schemas import (
     ApiResponse,
     CanslimScannerResponse,
+    StockDetailsResponse,
     StockListResponse,
     StockUniverseListResponse,
 )
@@ -297,6 +299,51 @@ async def list_universe_stocks(
             "Trigger a refresh via POST /api/admin/scanners/refresh."
         )
     return ApiResponse(data=data, message=message)
+
+
+@router.get("/stocks/{symbol}", response_model=ApiResponse[StockDetailsResponse])
+async def get_stock_details(symbol: str, db: AsyncSession = Depends(get_db)):
+    """Complete available details for ONE stock: company profile, market
+    data, valuation, financials, profitability, balance sheet, ownership and
+    dividends, each section with a data-availability indicator.
+
+    Separate from GET /stocks on purpose (that stays a lightweight, paginated
+    listing). Served from PostgreSQL (stock_fundamentals_snapshots +
+    daily_prices + stock_universe_members); Yahoo Finance (yfinance) is only
+    used to fill a missing snapshot or refresh one older than the configured
+    TTL - see app.scanners.stock_details_service. Fields the provider did
+    not supply are null and listed under `dataAvailability`; they are never
+    guessed. 404 for a symbol that is in no stock universe and has no stored
+    snapshot (no provider call is made for it).
+    """
+    normalized = stock_details_service.normalize_symbol(symbol)
+    if normalized is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid stock symbol '{symbol}': use 1-10 characters of A-Z, 0-9, '.', '-'.",
+        )
+
+    try:
+        details = await stock_details_service.get_stock_details(db, normalized)
+    except stock_details_service.StockNotFound:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Stock '{normalized}' was not found: it is not in any ingested stock universe "
+                "and has no stored fundamentals."
+            ),
+        ) from None
+
+    message = None
+    status = details.freshness.refresh_status
+    if status == "refresh_failed":
+        message = (
+            "Fundamentals could not be refreshed from the data provider; "
+            "see dataAvailability for what is available."
+        )
+    elif details.data_availability.overall != "complete":
+        message = "Some fields are unavailable for this stock; see dataAvailability."
+    return ApiResponse(data=details, message=message)
 
 
 @router.get("/canslim", response_model=ApiResponse[CanslimScannerResponse])

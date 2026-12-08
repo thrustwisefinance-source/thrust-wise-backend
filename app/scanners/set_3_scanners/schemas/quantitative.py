@@ -21,6 +21,13 @@ _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,9}$")
 
 ConditionStatus = Literal["passed", "failed", "unavailable", "not_meaningful"]
 CalculationStatus = Literal["complete", "partial", "unavailable", "error"]
+# Why a condition could not be evaluated (or "none" when it was):
+#   missing            the input is absent (provider has no value / not enough history)
+#   invalid            a value exists but is not a usable number (e.g. Yahoo's "Infinity")
+#   not_applicable     valid value that "below threshold" cannot meaningfully test
+#                      (negative forward P/E = negative earnings; negative equity)
+#   calculation_failed enough data was supplied but the indicator is undefined (flat prices)
+DataIssue = Literal["none", "missing", "invalid", "not_applicable", "calculation_failed"]
 
 
 class ScannerRequest(CamelModel):
@@ -76,7 +83,10 @@ class ConditionResult(CamelModel):
     status: ConditionStatus
     passed: bool | None = None  # None = not evaluated (missing data)
     score: int | None = None  # 1 / 0, or None when the condition was not evaluated
-    message: str | None = None
+    message: str | None = None  # (unchanged) only set when the condition was not cleanly evaluated
+    # Always set: plain-language reason this condition passed / failed / was not evaluated.
+    explanation: str | None = None
+    data_issue: DataIssue = "none"
 
 
 class OpportunityFlag(CamelModel):
@@ -103,6 +113,17 @@ class ScannerDataAvailability(CamelModel):
     forward_pe_available: bool = False
     debt_to_equity_available: bool = False
     messages: list[str] = []
+    # Where the inputs came from: "database_daily_prices" / "database_snapshot"
+    # (PostgreSQL), "live_yfinance", or null when there was no input at all.
+    price_source: str | None = None
+    fundamentals_source: str | None = None
+    fundamentals_as_of: str | None = None  # when the stored fundamentals were pulled from Yahoo
+    # Inputs grouped by WHY they could not be used (names: moving_average,
+    # rsi, forward_pe, debt_to_equity). Empty lists mean everything was usable.
+    missing_inputs: list[str] = []
+    invalid_inputs: list[str] = []
+    not_applicable_inputs: list[str] = []
+    failed_calculations: list[str] = []
 
 
 class EffectiveParameters(CamelModel):
@@ -146,6 +167,9 @@ class ScanSummary(CamelModel):
     error: int
     score_distribution: dict[str, int] = {}
     rsi_opportunity_count: int = 0
+    # How many symbols' prices / fundamentals came from each source.
+    price_source_counts: dict[str, int] = {}
+    fundamentals_source_counts: dict[str, int] = {}
 
 
 class ScannerResponse(CamelModel):

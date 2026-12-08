@@ -1,0 +1,64 @@
+# Stock details API + Set 3 scanner data integration
+
+## Endpoints (separate responsibilities)
+
+| Endpoint | Purpose | Reads |
+|---|---|---|
+| `GET /api/scanners/stocks` | Lightweight, paginated listing (unchanged) | `stock_universe_members` only |
+| `GET /api/scanners/stocks/{symbol}` | Complete available details for one stock | `stock_fundamentals_snapshots`, `daily_prices`, `stock_universe_members` |
+| `POST /api/scanners/quantitative_set3` | Technical-Fundamental Composite Scoring (0-4) | `daily_prices`, `stock_fundamentals_snapshots`; Yahoo only as fallback |
+
+## Response of `GET /stocks/{symbol}`
+
+`ApiResponse { success, message, data }`. `data` holds `symbol`, `universe`, `provider`, `lastUpdated`,
+`freshness`, `dataAvailability` and the sections `companyProfile`, `marketData`, `valuationMetrics`,
+`financialInformation`, `profitability`, `balanceSheet`, `ownership`, `dividends`.
+
+* Every metric is nullable: `null` = the provider/database has no value. Nothing is defaulted or guessed.
+  `dataAvailability.sections.<name>` gives `status` (complete | partial | unavailable), `availableFields`,
+  `totalFields`, `missingFields` (camelCase, same keys as the section) and `source`.
+* Ratios stay fractions (0.25 = 25%): margins, ROE/ROA, growth, ownership, payout ratio, dividend yield.
+* `balanceSheet.debtToEquity` is a ratio (Yahoo's percentage / 100); the raw Yahoo value is `debtToEquityProviderValue`.
+* `marketData` price/previous close/volume/average volume (63-day)/52-week range come from `daily_prices`
+  (`priceSource`); beta and market cap come from the snapshot. The provider's own snapshot values are only a
+  labelled fallback (`priceSource: provider_snapshot`).
+* `dividends.dividendYield` is derived as annual rate / price (Yahoo's `dividendYield` changed units in 2025 and is not used).
+* `companyProfile.description` is Yahoo's `longBusinessSummary`; `businessSummary` is a short excerpt derived from it.
+* `ownership.institutionalHoldersCount` is the length of Yahoo's top-holders table (a lower bound).
+* 404 = symbol in no universe and no snapshot (no provider call is made); 422 = malformed symbol.
+
+## Freshness / refresh strategy
+
+* Fresh snapshot (< `STOCK_DETAILS_TTL_HOURS`, default 24h): served from PostgreSQL, no Yahoo call.
+* Missing snapshot (or one written before migration 0006): one awaited yfinance refresh (bounded by
+  `STOCK_DETAILS_REFRESH_TIMEOUT_SECONDS`), then served from PostgreSQL.
+* Stale snapshot: served immediately, refreshed in the background (`freshness.refreshStatus = refresh_scheduled`).
+* One in-flight refresh per symbol; per-symbol cooldown after every attempt
+  (`STOCK_DETAILS_REFRESH_COOLDOWN_MINUTES`, in-process + `last_refresh_attempt_at` on the row).
+* A failed refresh never overwrites good data and never makes it look fresh (`fetched_at` only moves on success).
+* The nightly/admin bulk refresh (`POST /api/admin/scanners/refresh`) now fills the new columns too.
+* `STOCK_DETAILS_ON_DEMAND_REFRESH=false` makes the endpoint strictly read-only.
+
+## Set 3 scanner (`quantitative_set3`)
+
+Scoring rules and thresholds are unchanged (price > MA, RSI < 70, forward P/E < 20, D/E < 1, strict "below";
+RSI < 30 stays a separate flag). `calculationVersion` is `tfcs-1.1.0` so cached 1.0.0 entries are not reused.
+
+* Inputs: stored closes + stored `forward_pe` / `debt_to_equity_provider_value` first (2-3 batched queries for the
+  whole request); live yfinance only for a piece that is missing or too old
+  (`SCANNER_PRICE_MAX_AGE_DAYS`, `SCANNER_FUNDAMENTALS_MAX_AGE_HOURS`). If the live call fails, older stored data is
+  used and labelled. If PostgreSQL is unreachable the scan falls back to the previous live-only behaviour.
+* Each result reports `dataAvailability.priceSource` / `fundamentalsSource` / `fundamentalsAsOf`.
+* Each condition has `explanation` (why it passed/failed/was not evaluated) and `dataIssue`:
+  `none | missing | invalid | not_applicable | calculation_failed`. Missing/invalid data is never a failed condition
+  (`score: null`). `dataAvailability.missingInputs / invalidInputs / notApplicableInputs / failedCalculations` list the inputs.
+
+## Database (migration `0006_stock_details`, additive, nullable, no new table)
+
+New columns on `stock_fundamentals_snapshots`: `forward_pe`, `trailing_pe`, `debt_to_equity_provider_value`,
+`details_json`, `details_schema_version`, `last_refresh_attempt_at`, `last_refresh_error`; new index on `fetched_at`.
+Existing rows read back NULL until their symbol is refreshed. NULL typed columns mean "provider has no value" only
+when `details_schema_version` is set.
+
+NOTE: `0005_stock_universe_listing_index` previously had no `.py` extension, so Alembic never loaded it. It is renamed
+to `.py` (idempotent `if_not_exists`), which 0006 requires.

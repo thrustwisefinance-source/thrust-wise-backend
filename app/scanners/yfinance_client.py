@@ -167,6 +167,13 @@ def _fetch_institutional_holders_sync(symbol: str) -> pd.DataFrame | None:
     return df
 
 
+def _fetch_dividends_sync(symbol: str) -> pd.Series | None:
+    series = yf.Ticker(symbol).dividends
+    if series is None or len(series) == 0:
+        return None
+    return series
+
+
 def _fetch_history_range_sync(
     symbol: str, start: datetime.date, end: datetime.date
 ) -> pd.DataFrame | None:
@@ -249,6 +256,15 @@ async def fetch_institutional_holders(symbol: str) -> pd.DataFrame | None:
     return await _run_with_retry(
         _fetch_institutional_holders_sync, symbol, log_ctx=f"institutional_holders:{symbol}"
     )
+
+
+async def fetch_dividends(symbol: str) -> pd.Series | None:
+    """Cash-dividend history (Series of amount per share, indexed by
+    ex-dividend date). None on failure OR for a non-dividend payer - the
+    caller distinguishes the two via Ticker.info's dividend fields, never
+    by assuming "no dividends".
+    """
+    return await _run_with_retry(_fetch_dividends_sync, symbol, log_ctx=f"dividends:{symbol}")
 
 
 async def fetch_price_history_range(
