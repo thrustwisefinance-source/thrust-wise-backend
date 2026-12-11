@@ -22,11 +22,17 @@ from app.schemas.strategy_set3 import (
 )
 from app.strategies.set_3_strategies.schemas.quantitative import (
     AVP_STRATEGY_ID,
+    COMPOUND_GROWTH_ID,
     FED_STRATEGY_ID,
+    SHORT_IRON_CONDOR_ID,
     AsymmetricVolatilityParams,
     AsymmetricVolatilityResult,
+    CompoundGrowthParams,
+    CompoundGrowthResult,
     FedModelParams,
     FedModelResult,
+    ShortIronCondorParams,
+    ShortIronCondorResult,
 )
 
 RANDOMIZED_STRATEGY_ID = "randomized_investment_simulation"
@@ -38,10 +44,22 @@ QUANTITATIVE_SET3_STRATEGY_KEYS: tuple[str, ...] = (
     FED_STRATEGY_ID,
     BAYESIAN_STRATEGY_ID,
     CONTROL_CHART_STRATEGY_ID,
+    SHORT_IRON_CONDOR_ID,
+    COMPOUND_GROWTH_ID,
 )
+# Network-bound / parameter-heavy strategies that run only when selected explicitly with
+# ?strategies=... so the default call stays fast and unchanged for existing clients.
+OPT_IN_STRATEGY_KEYS: tuple[str, ...] = (SHORT_IRON_CONDOR_ID, COMPOUND_GROWTH_ID)
 
 __all__ = [
+    "COMPOUND_GROWTH_ID",
+    "OPT_IN_STRATEGY_KEYS",
+    "SHORT_IRON_CONDOR_ID",
+    "ShortIronCondorParams",
+    "ShortIronCondorResult",
     "AsymmetricVolatilityParams",
+    "CompoundGrowthParams",
+    "CompoundGrowthResult",
     "FedModelParams",
     "QuantitativeSet3ExtendedResponse",
     "QuantitativeSet3ExtendedStrategies",
@@ -55,6 +73,8 @@ class QuantitativeSet3ExtendedStrategies(CamelModel):
     fed_model_relative_valuation: FedModelResult | None = None
     bayesian_return_risk_model: BayesianReturnRiskResult | None = None
     statistical_control_chart_strategy: ControlChartResult | None = None
+    short_iron_condor: ShortIronCondorResult | None = None
+    compound_growth_calculator: CompoundGrowthResult | None = None
 
 
 class QuantitativeSet3ExtendedResponse(Set3CategoryBase):

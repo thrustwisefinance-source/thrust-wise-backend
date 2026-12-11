@@ -27,7 +27,10 @@ from typing import Awaitable, Callable
 from app.scanners.set_3_scanners.base import CATEGORY_QUANTITATIVE, ScannerDescriptor
 from app.scanners.set_3_scanners.schemas.quantitative import (
     SCANNER_ID,
+    Classification,
     EffectiveParameters,
+    GroupScore,
+    RankedStockScore,
     ScannerRequest,
     ScannerResponse,
     ScanSummary,
@@ -152,16 +155,28 @@ async def scan_symbols(
     *,
     fetcher: Fetcher | None = None,
     universe: str | None = None,
+    max_concurrency: int | None = None,
 ) -> ScannerResponse:
-    """Scan every symbol independently (one failure never blocks the others)."""
+    """Scan every symbol independently (one failure never blocks the others).
+
+    ``max_concurrency`` (default: unbounded, the previous behaviour) bounds how
+    many symbols are analysed at once - used by the whole-universe scan.
+    """
     params = effective_parameters(req)
     as_of = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-    results = await asyncio.gather(
-        *(
-            analyze_symbol(s, params, use_cache=req.use_cache, fetcher=fetcher, as_of=as_of)
-            for s in symbols
-        )
-    )
+    gate = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+
+    async def one(symbol: str) -> StockScoreResult:
+        if gate is None:
+            return await analyze_symbol(
+                symbol, params, use_cache=req.use_cache, fetcher=fetcher, as_of=as_of
+            )
+        async with gate:
+            return await analyze_symbol(
+                symbol, params, use_cache=req.use_cache, fetcher=fetcher, as_of=as_of
+            )
+
+    results = await asyncio.gather(*(one(s) for s in symbols))
     results = list(results)
     status = Counter(r.calculation_status for r in results)
     dist = Counter(str(r.total_score) for r in results if r.total_score is not None)
@@ -195,3 +210,106 @@ async def scan_symbols(
         summary=summary,
         notes=NOTES,
     )
+
+
+# ---------------------------------------------------------------------------
+# Whole-universe scan (GET /api/scanners/quantitative_set3)
+#
+# Re-uses ``scan_symbols`` / ``analyze_symbol`` / ``scoring_service.score_stock``
+# exactly as they are - only company metadata, a ranking and two sub-scores are
+# added around the unchanged per-stock result.
+# ---------------------------------------------------------------------------
+
+DEFAULT_UNIVERSE_CONCURRENCY = 16
+
+UNIVERSE_NOTES = [
+    "Every eligible stock of the universe is scored automatically; no symbol selection or "
+    "request body is needed. A stock whose data cannot be fetched is returned with "
+    "calculationStatus 'unavailable' / 'error' and never fails the whole scan.",
+    "`rank` is a competition rank on totalScore (ties share a rank; 1 = highest). Stocks that "
+    "could not be scored have rank null and are listed last.",
+    "`technicalScore` = price-above-MA + RSI-below-upper (max 2); `fundamentalScore` = forward "
+    "P/E-below + debt-to-equity-below (max 2). They are a split of the unchanged 0-4 total.",
+    "`classification` is a descriptive label of totalScore only (4 strong, 3 favorable, 2 mixed, "
+    "1 weak, 0 poor) - not a buy / sell / hold recommendation.",
+]
+
+_TECHNICAL_KEYS = (("priceAboveMa", "price_above_ma"), ("rsiBelowUpper", "rsi_below_upper"))
+_FUNDAMENTAL_KEYS = (
+    ("forwardPeBelowThreshold", "forward_pe_below_threshold"),
+    ("debtToEquityBelowThreshold", "debt_to_equity_below_threshold"),
+)
+_CLASSIFICATION: dict[int, Classification] = {
+    4: "strong", 3: "favorable", 2: "mixed", 1: "weak", 0: "poor",
+}
+
+
+def classify(total_score: int | None) -> Classification:
+    """Descriptive label of the 0-4 score (never a recommendation)."""
+    if total_score is None:
+        return "unscored"
+    return _CLASSIFICATION.get(total_score, "unscored")
+
+
+def group_score(result: StockScoreResult, keys: tuple[tuple[str, str], ...]) -> GroupScore:
+    values = {camel: getattr(result.individual_scores, attr) for camel, attr in keys}
+    evaluated = [v for v in values.values() if v is not None]
+    return GroupScore(
+        score=sum(evaluated) if evaluated else None,
+        max_score=len(keys),
+        evaluated_conditions=len(evaluated),
+        breakdown=values,
+    )
+
+
+def to_ranked(result: StockScoreResult, member: object | None = None) -> RankedStockScore:
+    """Wrap an unchanged per-stock result with company data and sub-scores."""
+    return RankedStockScore(
+        **result.model_dump(by_alias=False),
+        company_name=getattr(member, "name", None),
+        sector=getattr(member, "sector", None),
+        industry=getattr(member, "industry", None),
+        classification=classify(result.total_score),
+        technical_score=group_score(result, _TECHNICAL_KEYS),
+        fundamental_score=group_score(result, _FUNDAMENTAL_KEYS),
+    )
+
+
+def rank_results(results: list[RankedStockScore]) -> list[RankedStockScore]:
+    """Order by totalScore (high first), complete scores before incomplete ones, then symbol;
+    assign a competition rank on totalScore. Unscored stocks come last with rank None."""
+    scored = sorted(
+        (r for r in results if r.total_score is not None),
+        key=lambda r: (-r.total_score, not r.score_complete, r.symbol),
+    )
+    unscored = sorted((r for r in results if r.total_score is None), key=lambda r: r.symbol)
+    prev_score: int | None = None
+    prev_rank = 0
+    for position, r in enumerate(scored, start=1):
+        if r.total_score != prev_score:
+            prev_rank, prev_score = position, r.total_score
+        r.rank = prev_rank
+    for r in unscored:
+        r.rank = None
+    return scored + unscored
+
+
+async def scan_universe(
+    members: list,
+    req: ScannerRequest,
+    *,
+    fetcher: Fetcher | None = None,
+    universe: str,
+    max_concurrency: int = DEFAULT_UNIVERSE_CONCURRENCY,
+) -> tuple[list[RankedStockScore], ScanSummary, EffectiveParameters, str]:
+    """Score every universe member independently and rank the results.
+
+    Returns ``(ranked_results, summary, parameters, as_of)``.
+    """
+    by_symbol = {str(m.symbol).upper(): m for m in members}
+    symbols = list(by_symbol)
+    scan = await scan_symbols(
+        symbols, req, fetcher=fetcher, universe=universe, max_concurrency=max_concurrency
+    )
+    ranked = rank_results([to_ranked(r, by_symbol.get(r.symbol)) for r in scan.results])
+    return ranked, scan.summary, scan.parameters, scan.as_of

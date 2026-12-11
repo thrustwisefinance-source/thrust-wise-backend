@@ -1,106 +1,444 @@
 """
-Set 3 stock scanner endpoint (separate from the ETF strategies and from the
+Set 3 stock scanner endpoints (separate from the ETF strategies and from the
 CANSLIM scanner router, neither of which is modified).
 
-    POST /api/scanners/quantitative_set3
+    GET /api/scanners/quantitative_set3?scanner=technical_fundamental_composite_scoring|dividend_stock_screener
 
 Technical-Fundamental Composite Scoring: each stock gets a 0-4 score from four
-independent conditions plus a separate "RSI below 30" flag. A failure for one
-symbol never prevents the others from being processed.
+independent conditions plus a separate "RSI below 30" flag. The endpoint works
+like the CANSLIM scanner: it loads the stock universe (S&P 500) from the
+database and scores every member automatically - there is no request body and
+no symbol selection. A failure for one symbol never prevents the others from
+being processed.
+
+The previous ``POST /api/scanners/quantitative_set3`` (explicit symbol list)
+was replaced by the GET above (same path); the scoring formulas are unchanged.
 """
 
 from __future__ import annotations
 
+import asyncio
+import datetime
 import logging
-import re
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.scanners import universe as scanner_universe
+from app.scanners.set_3_scanners.quantitative import dividend_screener as divs
 from app.scanners.set_3_scanners.quantitative import technical_fundamental_composite as tfcs
-from app.scanners.set_3_scanners.schemas.quantitative import MAX_SYMBOLS
-from app.scanners.set_3_scanners.services import stock_data_service
-from app.schemas.common import ApiResponse
-from app.schemas.scanners_set3 import (
-    QuantitativeScannerSet3Request,
-    QuantitativeScannerSet3Response,
+from app.scanners.set_3_scanners.schemas.dividend import (
+    DividendScreenerResponse,
+    DividendStockResult,
 )
+from app.scanners.set_3_scanners.schemas.quantitative import (
+    CompositeFilters,
+    CompositeScanResponse,
+    Pagination,
+    RankedStockScore,
+    ScannerRequest,
+)
+from app.scanners.set_3_scanners.services import (
+    cache_service,
+    dividend_data_service,
+    stock_data_service,
+)
+from app.schemas.common import ApiResponse
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/scanners", tags=["scanners-set3"])
 
-_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,9}$")
+DEFAULT_UNIVERSE = "sp500"
+MAX_PAGE_SIZE = 500
+
+# One in-flight whole-universe scan per cache key (prevents a stampede of identical scans).
+_scan_locks: dict[str, asyncio.Lock] = {}
 
 
-@router.post(
-    "/quantitative_set3",
-    response_model=ApiResponse[QuantitativeScannerSet3Response],
-)
-async def run_quantitative_set3(
-    body: QuantitativeScannerSet3Request,
-    db: AsyncSession = Depends(get_db),
-):
-    """Score one or more stocks (Technical-Fundamental Composite Scoring)."""
-    symbols = list(body.symbols)
-    universe_key: str | None = None
-    notes: list[str] = []
+def _lock_for(key: str) -> asyncio.Lock:
+    lock = _scan_locks.get(key)
+    if lock is None:
+        lock = _scan_locks[key] = asyncio.Lock()
+    return lock
 
-    if body.universe:
-        source = scanner_universe.get_universe_source(body.universe)
-        if source is None:
-            raise HTTPException(status_code=404, detail=f"Unknown universe: {body.universe}")
-        universe_key = source.key
-        members = await scanner_universe.get_stock_universe(db, source.key)
-        if not members:
-            if not symbols:
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        f"The '{source.key}' universe has not been ingested yet; supply "
-                        "'symbols' explicitly or run the scanner universe ingestion first."
-                    ),
-                )
-            notes.append(f"Universe '{source.key}' is not ingested; only the supplied symbols were scanned.")
-        for m in members[: body.universe_limit]:
-            s = str(m.symbol).upper()
-            if _SYMBOL_RE.match(s) and s not in symbols:
-                symbols.append(s)
-        if members and len(members) > body.universe_limit:
-            notes.append(
-                f"Universe '{source.key}' has {len(members)} members; the first "
-                f"{body.universe_limit} (alphabetical) were scanned (universeLimit)."
-            )
 
-    if not symbols:
-        raise HTTPException(status_code=422, detail="No valid symbols to scan.")
-    if len(symbols) > MAX_SYMBOLS:
-        raise HTTPException(
-            status_code=422,
-            detail=f"At most {MAX_SYMBOLS} symbols can be scanned per request (got {len(symbols)}).",
-        )
+def _validation_message(exc: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(p) for p in e['loc'])}: {e['msg'].removeprefix('Value error, ')}"
+        for e in exc.errors()
+    )
 
-    # PostgreSQL first: one batched read of stored prices + fundamentals for
-    # every symbol; Yahoo is only called per symbol for what is missing or too
-    # old. If the database is unreachable the scan degrades to the previous
-    # live-only behaviour instead of failing.
-    fetcher = None
+
+async def _build_fetcher(db: AsyncSession, symbols: list[str], req: ScannerRequest, notes: list[str]):
+    """PostgreSQL first: one batched read of stored prices + fundamentals for every symbol;
+    Yahoo is only called per symbol for what is missing or too old. If the database is
+    unreachable the scan degrades to live-only behaviour instead of failing."""
     try:
-        fetcher = await stock_data_service.build_db_first_fetcher_for(
-            db, symbols, body.ma_period, body.rsi_period
+        return await stock_data_service.build_db_first_fetcher_for(
+            db, symbols, req.ma_period, req.rsi_period
         )
     except Exception:  # noqa: BLE001 - stored data is an optimisation, never a requirement
         logger.warning("Stored scanner inputs unavailable; falling back to live provider data", exc_info=True)
         notes.append("Stored price/fundamental data could not be read; all inputs were fetched live.")
+        return None
 
-    data = await tfcs.scan_symbols(symbols, body, universe=universe_key, fetcher=fetcher)
-    data.notes = notes + data.notes
+
+async def _run_composite_scan(
+    db: AsyncSession, source, req: ScannerRequest
+) -> dict:
+    """The expensive part: score the whole universe. Returns a JSON-able dict that is cached."""
+    members = await scanner_universe.get_stock_universe(db, source.key)
+    if not members:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"The '{source.key}' universe has not been ingested yet. "
+                "Trigger a refresh via POST /api/admin/scanners/refresh."
+            ),
+        )
+    notes: list[str] = []
+    symbols = [str(m.symbol).upper() for m in members]
+    fetcher = await _build_fetcher(db, symbols, req, notes)
+    ranked, summary, params, as_of = await tfcs.scan_universe(
+        members, req, fetcher=fetcher, universe=source.key
+    )
+    return {
+        "as_of": as_of,
+        "universe_size": len(members),
+        "parameters": params.model_dump(mode="json", by_alias=False),
+        "summary": summary.model_dump(mode="json", by_alias=False),
+        "results": [r.model_dump(mode="json", by_alias=False) for r in ranked],
+        "notes": notes,
+        "data_updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+
+async def _composite_response(
+    db: AsyncSession,
+    *,
+    universe: str,
+    ma_period: int,
+    rsi_period: int,
+    rsi_upper_threshold: float,
+    rsi_opportunity_threshold: float,
+    forward_pe_threshold: float,
+    debt_to_equity_threshold: float,
+    min_score: int | None,
+    only_complete: bool,
+    sector: str | None,
+    industry: str | None,
+    sort: str,
+    limit: int,
+    offset: int,
+    use_cache: bool,
+) -> ApiResponse[CompositeScanResponse]:
+    """Score EVERY stock of the universe (default S&P 500) with the Technical-Fundamental
+    Composite Scoring methodology and return them ranked, with the technical / fundamental
+    sub-scores, per-condition breakdowns and data-availability information.
+
+    Same automatic pattern as ``GET /api/scanners/canslim``: the universe is read from the
+    database, inputs come from PostgreSQL first (Yahoo Finance only for missing / stale
+    pieces), one stock failing never fails the scan, and results are paginated.
+    Screening analytics only - not investment advice.
+    """
+    source = scanner_universe.get_universe_source(universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {universe}")
+    try:
+        req = ScannerRequest(
+            universe=source.key,
+            ma_period=ma_period,
+            rsi_period=rsi_period,
+            rsi_upper_threshold=rsi_upper_threshold,
+            rsi_opportunity_threshold=rsi_opportunity_threshold,
+            forward_pe_threshold=forward_pe_threshold,
+            debt_to_equity_threshold=debt_to_equity_threshold,
+            use_cache=use_cache,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=_validation_message(exc)) from exc
+
+    params = tfcs.effective_parameters(req)
+    fingerprint = cache_service.scanner_fingerprint(
+        tfcs.SCANNER_ID + ":universe", params, tfcs.CALCULATION_VERSION
+    )
+    as_of = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    key = cache_service.scanner_cache_key("quantitative_universe", source.key, as_of, fingerprint)
+
+    scan = await cache_service.get_cached(key) if use_cache else None
+    if scan is None:
+        async with _lock_for(key):
+            scan = await cache_service.get_cached(key) if use_cache else None
+            if scan is None:
+                scan = await _run_composite_scan(db, source, req)
+                if use_cache:
+                    clean = scan["summary"]["error"] == 0 and scan["summary"]["unavailable"] == 0
+                    await cache_service.set_cached(
+                        key, scan,
+                        cache_service.TTL_COMPLETE_SECONDS if clean else cache_service.TTL_PARTIAL_SECONDS,
+                    )
+
+    results = [RankedStockScore.model_validate(r) for r in scan["results"]]
+    if min_score is not None:
+        results = [r for r in results if r.total_score is not None and r.total_score >= min_score]
+    if only_complete:
+        results = [r for r in results if r.score_complete]
+    if sector:
+        results = [r for r in results if (r.sector or "").lower() == sector.lower()]
+    if industry:
+        results = [r for r in results if (r.industry or "").lower() == industry.lower()]
+    if sort == "symbol":
+        results.sort(key=lambda r: r.symbol)
+
+    total = len(results)
+    page = results[offset : offset + limit]
+    data = CompositeScanResponse.model_validate(
+        {
+            "calculation_version": tfcs.CALCULATION_VERSION,
+            "as_of": scan["as_of"],
+            "universe": source.key,
+            "universe_label": source.label,
+            "universe_size": scan["universe_size"],
+            "parameters": scan["parameters"],
+            "filters_applied": CompositeFilters(
+                min_score=min_score, only_complete=only_complete, sector=sector,
+                industry=industry, sort=sort,
+            ),
+            "pagination": Pagination(
+                total=total, limit=limit, offset=offset, returned=len(page),
+                has_more=offset + len(page) < total,
+            ),
+            "results": page,
+            "summary": scan["summary"],
+            "notes": list(scan.get("notes", [])) + tfcs.NOTES + tfcs.UNIVERSE_NOTES,
+            "data_updated_at": scan.get("data_updated_at"),
+        }
+    )
     failed = data.summary.error + data.summary.unavailable
     message = (
-        f"{failed} of {data.summary.requested} symbol(s) could not be scored; see each result's error / dataAvailability."
+        f"{failed} of {data.summary.requested} symbol(s) could not be scored; "
+        "see each result's error / dataAvailability."
         if failed
         else None
     )
     return ApiResponse(data=data, message=message)
+
+
+# ---------------------------------------------------------------------------
+# Dividend Stock Screener
+# ---------------------------------------------------------------------------
+
+DIVIDEND_CACHE_TTL_SECONDS = 1800
+_SUSTAINABILITY_VALUES = ("strong", "adequate", "weak", "at_risk", "unknown")
+_CUT_RISK_VALUES = ("low", "moderate", "high", "unknown")
+
+
+def _csv_choice(raw: str | None, allowed: tuple[str, ...], name: str) -> list[str]:
+    if not raw:
+        return []
+    values = [v.strip().lower() for v in raw.split(",") if v.strip()]
+    bad = [v for v in values if v not in allowed]
+    if bad:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {name}: {', '.join(bad)}. Allowed: {', '.join(allowed)}",
+        )
+    return list(dict.fromkeys(values))
+
+
+async def _run_dividend_scan(db: AsyncSession, source) -> dict:
+    members = await scanner_universe.get_stock_universe(db, source.key)
+    if not members:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"The '{source.key}' universe has not been ingested yet. "
+                "Trigger a refresh via POST /api/admin/scanners/refresh."
+            ),
+        )
+    loaded = await dividend_data_service.load_dividend_inputs(db, members)
+    results = divs.scan_universe(members, loaded.inputs)
+    summary = divs.summarize(
+        results,
+        live_fallback_count=loaded.live_fallback_count,
+        skipped_live_fallback=loaded.skipped_live_fallback,
+    )
+    return {
+        "as_of": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
+        "universe_size": len(members),
+        "summary": summary.model_dump(mode="json", by_alias=False),
+        "results": [r.model_dump(mode="json", by_alias=False) for r in results],
+        "notes": loaded.notes,
+        "data_updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+
+async def _dividend_response(
+    db: AsyncSession,
+    *,
+    universe: str,
+    min_yield: float | None,
+    max_payout_ratio: float | None,
+    min_dividend_growth: float | None,
+    min_consistency_years: int | None,
+    dividend_payers_only: bool,
+    sustainability: str | None,
+    cut_risk: str | None,
+    sector: str | None,
+    sort: str,
+    limit: int,
+    offset: int,
+    use_cache: bool,
+) -> ApiResponse[DividendScreenerResponse]:
+    """Dividend Stock Screener over the S&P 500 universe.
+
+    Every stock is analysed automatically (yield, annual dividend, payout ratio, growth,
+    consistency, frequency, sustainability, cut risk) and given an overall 0-100 dividend
+    score that is NOT based on yield alone (see ``methodology``). Filters are applied on top
+    of the scored universe; ``rank`` is the stock's rank in the whole universe.
+    Screening analytics only - not investment advice.
+    """
+    source = scanner_universe.get_universe_source(universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {universe}")
+    spec = divs.FilterSpec(
+        min_yield=min_yield,
+        max_payout_ratio=max_payout_ratio,
+        min_dividend_growth=min_dividend_growth,
+        min_consistency_years=min_consistency_years,
+        dividend_payers_only=dividend_payers_only,
+        sustainability=_csv_choice(sustainability, _SUSTAINABILITY_VALUES, "sustainability"),
+        cut_risk=_csv_choice(cut_risk, _CUT_RISK_VALUES, "cut_risk"),
+        sector=sector,
+        sort=sort,
+    )
+
+    as_of = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    fingerprint = cache_service.scanner_fingerprint(divs.SCANNER_ID, {}, divs.CALCULATION_VERSION)
+    key = cache_service.scanner_cache_key("dividend_universe", source.key, as_of, fingerprint)
+    scan = await cache_service.get_cached(key) if use_cache else None
+    if scan is None:
+        async with _lock_for(key):
+            scan = await cache_service.get_cached(key) if use_cache else None
+            if scan is None:
+                scan = await _run_dividend_scan(db, source)
+                if use_cache:
+                    await cache_service.set_cached(key, scan, DIVIDEND_CACHE_TTL_SECONDS)
+
+    all_results = [DividendStockResult.model_validate(r) for r in scan["results"]]
+    filtered, excluded_by = divs.apply_filters(all_results, spec)
+    total = len(filtered)
+    page = filtered[offset : offset + limit]
+    data = DividendScreenerResponse.model_validate(
+        {
+            "calculation_version": divs.CALCULATION_VERSION,
+            "as_of": scan["as_of"],
+            "universe": source.key,
+            "universe_label": source.label,
+            "universe_size": scan["universe_size"],
+            "filters_applied": divs.filters_model(spec, excluded_by),
+            "pagination": Pagination(
+                total=total, limit=limit, offset=offset, returned=len(page),
+                has_more=offset + len(page) < total,
+            ),
+            "results": page,
+            "summary": scan["summary"],
+            "methodology": divs.METHODOLOGY,
+            "notes": list(scan.get("notes", [])) + divs.NOTES,
+            "data_updated_at": scan.get("data_updated_at"),
+        }
+    )
+    s = data.summary
+    unscored = s.unavailable + s.error
+    message = (
+        f"{unscored} of {s.requested} symbol(s) have no usable dividend data; "
+        "see each result's dataAvailability."
+        if unscored
+        else None
+    )
+    return ApiResponse(data=data, message=message)
+
+
+# ---------------------------------------------------------------------------
+# The single Set 3 quantitative scanner endpoint
+# ---------------------------------------------------------------------------
+
+ScannerChoice = Literal["technical_fundamental_composite_scoring", "dividend_stock_screener"]
+COMPOSITE_SORTS = ("rank", "symbol")
+DIVIDEND_SORTS = ("score", "yield", "growth", "payout", "symbol")
+
+
+@router.get(
+    "/quantitative_set3",
+    response_model=ApiResponse[CompositeScanResponse | DividendScreenerResponse],
+)
+async def get_quantitative_set3_scanner(
+    scanner: ScannerChoice = Query(
+        "technical_fundamental_composite_scoring",
+        description="Which Quantitative Set 3 scanner to run. Both scan the whole universe automatically.",
+    ),
+    universe: str = Query(DEFAULT_UNIVERSE, description="Stock universe key, e.g. 'sp500'."),
+    sector: str | None = Query(None, description="Filter by sector (exact, case-insensitive)"),
+    sort: str | None = Query(
+        None,
+        description="composite: rank (default) | symbol. dividend: score (default) | yield | growth | payout | symbol",
+    ),
+    limit: int = Query(100, ge=1, le=MAX_PAGE_SIZE),
+    offset: int = Query(0, ge=0),
+    use_cache: bool = Query(True, description="Reuse the cached universe scan of the same parameters"),
+    # --- technical_fundamental_composite_scoring ---
+    ma_period: int = Query(50, ge=2, le=400, description="[composite] Moving-average period (days)"),
+    rsi_period: int = Query(14, ge=2, le=100, description="[composite] RSI period (days)"),
+    rsi_upper_threshold: float = Query(70.0, gt=0, le=100, description="[composite] RSI must be below this to score"),
+    rsi_opportunity_threshold: float = Query(30.0, gt=0, lt=100, description="[composite] Separate 'RSI below' flag (adds no point)"),
+    forward_pe_threshold: float = Query(20.0, gt=0, le=1000, description="[composite] Forward P/E must be below this to score"),
+    debt_to_equity_threshold: float = Query(1.0, gt=0, le=100, description="[composite] Debt-to-equity must be below this to score"),
+    min_score: int | None = Query(None, ge=0, le=4, description="[composite] Only stocks with at least this total score"),
+    only_complete: bool = Query(False, description="[composite] Only stocks whose four conditions were all evaluated"),
+    industry: str | None = Query(None, description="[composite] Filter by industry (exact, case-insensitive)"),
+    # --- dividend_stock_screener ---
+    min_yield: float | None = Query(None, ge=0, le=100, description="[dividend] Minimum dividend yield (%)"),
+    max_payout_ratio: float | None = Query(None, gt=0, le=1000, description="[dividend] Maximum payout ratio (%)"),
+    min_dividend_growth: float | None = Query(None, ge=-100, le=1000, description="[dividend] Minimum compound annual dividend growth (%)"),
+    min_consistency_years: int | None = Query(None, ge=0, le=100, description="[dividend] Minimum consecutive years without a cut"),
+    dividend_payers_only: bool = Query(True, description="[dividend] Only stocks that currently pay a dividend"),
+    sustainability: str | None = Query(None, description="[dividend] Comma-separated: strong, adequate, weak, at_risk, unknown"),
+    cut_risk: str | None = Query(None, description="[dividend] Comma-separated: low, moderate, high, unknown"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stock Scanner -> Quantitative Set 3. One GET endpoint, no request body, no symbol list:
+    the S&P 500 universe is read from the database and every eligible stock is evaluated.
+
+    ``scanner=technical_fundamental_composite_scoring`` (default; replaces the former POST):
+    0-4 composite score with technical / fundamental breakdowns, ranked.
+    ``scanner=dividend_stock_screener``: dividend quality, sustainability and cut-risk screening.
+    Screening analytics only - not investment advice.
+    """
+    allowed = COMPOSITE_SORTS if scanner == "technical_fundamental_composite_scoring" else DIVIDEND_SORTS
+    if sort is not None and sort not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid sort '{sort}' for scanner '{scanner}'. Allowed: {', '.join(allowed)}",
+        )
+    sort = sort or allowed[0]
+    if scanner == "dividend_stock_screener":
+        return await _dividend_response(
+            db, universe=universe, min_yield=min_yield, max_payout_ratio=max_payout_ratio,
+            min_dividend_growth=min_dividend_growth, min_consistency_years=min_consistency_years,
+            dividend_payers_only=dividend_payers_only, sustainability=sustainability,
+            cut_risk=cut_risk, sector=sector, sort=sort, limit=limit, offset=offset,
+            use_cache=use_cache,
+        )
+    return await _composite_response(
+        db, universe=universe, ma_period=ma_period, rsi_period=rsi_period,
+        rsi_upper_threshold=rsi_upper_threshold,
+        rsi_opportunity_threshold=rsi_opportunity_threshold,
+        forward_pe_threshold=forward_pe_threshold,
+        debt_to_equity_threshold=debt_to_equity_threshold, min_score=min_score,
+        only_complete=only_complete, sector=sector, industry=industry, sort=sort,
+        limit=limit, offset=offset, use_cache=use_cache,
+    )

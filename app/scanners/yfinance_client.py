@@ -174,6 +174,16 @@ def _fetch_dividends_sync(symbol: str) -> pd.Series | None:
     return series
 
 
+def _fetch_option_expirations_sync(symbol: str) -> list[str]:
+    expirations = yf.Ticker(symbol).options
+    return [str(e) for e in expirations] if expirations else []
+
+
+def _fetch_option_chain_sync(symbol: str, expiration: str) -> dict | None:
+    chain = yf.Ticker(symbol).option_chain(expiration)
+    return {"calls": chain.calls, "puts": chain.puts}
+
+
 def _fetch_history_range_sync(
     symbol: str, start: datetime.date, end: datetime.date
 ) -> pd.DataFrame | None:
@@ -276,4 +286,23 @@ async def fetch_price_history_range(
     """
     return await _run_with_retry(
         _fetch_history_range_sync, symbol, start, end, log_ctx=f"history_range:{symbol}"
+    )
+
+
+async def fetch_option_expirations(symbol: str) -> list[str] | None:
+    """Listed option expiration dates (ISO strings, ascending). ``[]`` = the symbol has no
+    listed options; None = the provider call failed (caller must not treat it as "no options").
+    """
+    return await _run_with_retry(
+        _fetch_option_expirations_sync, symbol, log_ctx=f"option_expirations:{symbol}"
+    )
+
+
+async def fetch_option_chain(symbol: str, expiration: str) -> dict | None:
+    """Option chain for one expiration: ``{"calls": DataFrame, "puts": DataFrame}`` with the
+    raw yfinance columns (strike, bid, ask, lastPrice, volume, openInterest,
+    impliedVolatility, ...). None on failure.
+    """
+    return await _run_with_retry(
+        _fetch_option_chain_sync, symbol, expiration, log_ctx=f"option_chain:{symbol}:{expiration}"
     )

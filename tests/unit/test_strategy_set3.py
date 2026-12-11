@@ -3,7 +3,7 @@ API tests for the additive Set 3 endpoints:
 
     GET  /api/etfs/{symbol}/strategies/quantitative_set3   (+ asymmetric_volatility_persistence,
                                                              fed_model_relative_valuation)
-    POST /api/scanners/quantitative_set3                    (technical_fundamental_composite_scoring)
+    GET  /api/scanners/quantitative_set3
 
 The real routers are mounted on a throwaway FastAPI app in the same order as
 app/main.py. DB access, yfinance and Redis are replaced by fakes.
@@ -29,7 +29,7 @@ from app.routers import strategy_set3 as registry_router  # noqa: E402
 from app.scanners.set_3_scanners.services import cache_service as scanner_cache  # noqa: E402
 from app.scanners.set_3_scanners.services import stock_data_service as sds  # noqa: E402
 from app.schemas.common import ApiResponse  # noqa: E402
-from app.schemas.scanners_set3 import QuantitativeScannerSet3Response  # noqa: E402
+from app.schemas.scanners_set3 import CompositeScanResponse  # noqa: E402
 from app.schemas.strategies_set3 import QuantitativeSet3ExtendedResponse  # noqa: E402
 from app.strategies.set_3_strategies.quantitative_models import (  # noqa: E402
     asymmetric_volatility_persistence as avp,
@@ -187,8 +187,9 @@ def test_quantitative_set3_returns_the_three_independent_strategies(env):
     data = body["data"]
     assert data["symbol"] == "VOO" and data["category"] == "quantitative" and data["setName"] == "set3"
     assert [s["key"] for s in data["registeredStrategies"]] == [
-        RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID]
+        RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID, "short_iron_condor", "compound_growth_calculator"]
     st = data["strategies"]
+    assert st["shortIronCondor"] is None and st["compoundGrowthCalculator"] is None  # opt-in strategies
     assert st["randomizedInvestmentSimulation"] is not None  # existing strategy preserved
     for key, sid in (("asymmetricVolatilityPersistence", AVP_ID), ("fedModelRelativeValuation", FED_ID)):
         s = st[key]
@@ -283,7 +284,7 @@ def test_other_four_set3_categories_are_still_served_by_the_registry_router(env)
     for cat in ("technical", "regime", "calendar", "portfolio"):
         r = env.get(f"/api/etfs/VOO/strategies/{cat}_set3")
         assert r.status_code == 200 and r.json()["data"]["category"] == cat
-        expected = [RSI_MACD_ID] if cat == "technical" else []
+        expected = [RSI_MACD_ID, "moving_average_cross"] if cat == "technical" else []
         assert [s["key"] for s in r.json()["data"]["registeredStrategies"]] == expected
 
 
@@ -465,108 +466,17 @@ def test_corrupt_cache_entry_is_ignored(env):
 
 
 # ===========================================================================
-# Stock scanner: POST /api/scanners/quantitative_set3
+# Stock scanner: GET /api/scanners/quantitative_set3
+#   (automatic S&P 500 universe scan - no request body, no symbol list)
 # ===========================================================================
 
 S = "/api/scanners/quantitative_set3"
+OLD_POST = "/api/scanners/quantitative_set3"
 
 
-def test_scanner_returns_scores_with_full_breakdown(env):
-    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
-    r = env.post(S, json={"symbols": ["aapl"]})
-    assert r.status_code == 200, r.text
-    parsed = ApiResponse[QuantitativeScannerSet3Response].model_validate(r.json())
-    res = parsed.data.results[0]
-    assert res.symbol == "AAPL" and res.total_score == 4 and res.max_score == 4
-    assert res.calculation_status == "complete" and res.error is None
-    raw = r.json()["data"]["results"][0]
-    for field in ("symbol", "currentPrice", "movingAverage", "priceAboveMa", "rsi", "rsiBelowUpper",
-                  "forwardPe", "forwardPeBelowThreshold", "debtToEquity", "debtToEquityBelowThreshold",
-                  "individualScores", "totalScore", "maxScore", "rsiOpportunity", "dataAvailability",
-                  "calculationStatus", "error"):
-        assert field in raw, field
-    assert raw["individualScores"] == {"priceAboveMa": 1, "rsiBelowUpper": 1,
-                                       "forwardPeBelowThreshold": 1, "debtToEquityBelowThreshold": 1}
-    assert raw["rsiOpportunity"]["threshold"] == 30.0
-    assert r.json()["data"]["parameters"]["maPeriod"] == 50
-
-
-def test_scanner_configurable_thresholds_via_camel_case_body(env):
-    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
-    r = env.post(S, json={"symbols": ["AAPL"], "forwardPeThreshold": 10, "debtToEquityThreshold": 0.3,
-                          "maPeriod": 30, "rsiPeriod": 10, "rsiUpperThreshold": 40,
-                          "rsiOpportunityThreshold": 20})
-    res = r.json()["data"]["results"][0]
-    assert res["forwardPeBelowThreshold"]["status"] == "failed"
-    assert res["debtToEquityBelowThreshold"]["status"] == "failed"
-    assert res["rsiBelowUpper"]["status"] == "failed"  # RSI > 40
-    assert res["totalScore"] == 1  # only price > 30d MA
-    assert r.json()["data"]["parameters"] == {
-        "maPeriod": 30, "rsiPeriod": 10, "rsiUpperThreshold": 40.0, "rsiOpportunityThreshold": 20.0,
-        "forwardPeThreshold": 10.0, "debtToEquityThreshold": 0.3}
-
-
-def test_scanner_missing_fundamentals_are_unavailable_not_zero(env):
-    env.stocks["XYZ"] = (zigzag_up(), None, None)
-    res = env.post(S, json={"symbols": ["XYZ"]}).json()["data"]["results"][0]
-    assert res["forwardPe"] is None and res["debtToEquity"] is None
-    assert res["forwardPeBelowThreshold"]["status"] == "unavailable"
-    assert res["individualScores"]["forwardPeBelowThreshold"] is None
-    assert res["calculationStatus"] == "partial" and res["scoreComplete"] is False
-    assert res["totalScore"] == 2
-
-
-def test_scanner_isolates_failures_per_symbol(env):
-    env.stocks.update({"GOOD": (zigzag_up(), 12.0, 0.4), "BOOM": RuntimeError("token=abc123"),
-                       "EMPTY": (None, None, None)})
-    r = env.post(S, json={"symbols": ["GOOD", "BOOM", "EMPTY"]})
-    assert r.status_code == 200
-    by = {x["symbol"]: x for x in r.json()["data"]["results"]}
-    assert by["GOOD"]["totalScore"] == 4
-    assert by["BOOM"]["calculationStatus"] == "error" and by["BOOM"]["error"]
-    assert "abc123" not in r.text
-    assert by["EMPTY"]["calculationStatus"] == "unavailable"
-    s = r.json()["data"]["summary"]
-    assert (s["requested"], s["complete"], s["error"], s["unavailable"]) == (3, 1, 1, 1)
-    assert "could not be scored" in r.json()["message"]
-
-
-@pytest.mark.parametrize("body", [
-    {}, {"symbols": []}, {"symbols": ["BAD SYMBOL"]}, {"symbols": ["AAPL"], "maPeriod": 1},
-    {"symbols": ["AAPL"], "rsiOpportunityThreshold": 75},
-    {"symbols": ["AAPL"], "forwardPeThreshold": -5},
-    {"symbols": [f"S{i}" for i in range(101)]},
-    {"symbols": ["AAPL"], "rsiPeriod": "x"},
-])
-def test_scanner_request_validation_returns_422_envelope(env, body):
-    r = env.post(S, json=body)
-    assert r.status_code == 422
-    assert r.json()["success"] is False and r.json()["data"] is None
-    assert env.calls["stock"] == 0
-
-
-def test_scanner_rejects_get_and_is_separate_from_canslim_routes(env):
-    assert env.get(S).status_code == 405
-
-
-def test_scanner_cache_namespace_and_reuse(env):
-    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
-    env.post(S, json={"symbols": ["AAPL"]})
-    env.post(S, json={"symbols": ["AAPL"]})
-    assert env.calls["stock"] == 1
-    assert env.cache.sets and all(k.startswith("tw:set3:scanner:quantitative:AAPL:") for k in env.cache.sets)
-    assert not any(k.startswith("tw:v") for k in env.cache.sets + env.cache.gets)
-    env.post(S, json={"symbols": ["AAPL"], "forwardPeThreshold": 11})
-    assert env.calls["stock"] == 2  # different parameters -> different key
-
-
-def test_scanner_survives_redis_failure(env):
-    env.monkeypatch.setattr(scanner_cache, "cache", FakeCache(broken=True))
-    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
-    assert env.post(S, json={"symbols": ["AAPL"]}).json()["data"]["results"][0]["totalScore"] == 4
-
-
-# ---- universe handling -----------------------------------------------------
+def _members(*symbols, **meta):
+    return [types.SimpleNamespace(symbol=s, name=f"{s} Inc.", sector=meta.get("sector"),
+                                  industry=meta.get("industry")) for s in symbols]
 
 
 def _patch_universe(env, members):
@@ -576,35 +486,214 @@ def _patch_universe(env, members):
     env.monkeypatch.setattr(scanners_set3.scanner_universe, "get_stock_universe", get_universe)
 
 
-def test_universe_members_are_scanned_up_to_the_limit(env):
-    members = [types.SimpleNamespace(symbol=s) for s in ("AAA", "BBB", "CCC", "DDD")]
-    _patch_universe(env, members)
-    for s in ("AAA", "BBB", "CCC", "DDD", "ZZZ"):
+def scan_get(env, symbols, query="", **meta):
+    """Patch the universe to ``symbols`` and call the GET (the endpoint has no symbol input)."""
+    _patch_universe(env, _members(*symbols, **meta))
+    return env.get(S + ("?" + query if query else ""))
+
+
+def test_scanner_returns_scores_with_full_breakdown(env):
+    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
+    r = scan_get(env, ["AAPL"])
+    assert r.status_code == 200, r.text
+    parsed = ApiResponse[CompositeScanResponse].model_validate(r.json())
+    res = parsed.data.results[0]
+    assert res.symbol == "AAPL" and res.total_score == 4 and res.max_score == 4
+    assert res.calculation_status == "complete" and res.error is None
+    assert res.company_name == "AAPL Inc." and res.rank == 1 and res.classification == "strong"
+    assert res.technical_score.score == 2 and res.fundamental_score.score == 2
+    raw = r.json()["data"]["results"][0]
+    for field in ("symbol", "companyName", "currentPrice", "movingAverage", "priceAboveMa", "rsi",
+                  "rsiBelowUpper", "forwardPe", "forwardPeBelowThreshold", "debtToEquity",
+                  "debtToEquityBelowThreshold", "individualScores", "totalScore", "maxScore",
+                  "rank", "classification", "technicalScore", "fundamentalScore",
+                  "rsiOpportunity", "dataAvailability", "calculationStatus", "error"):
+        assert field in raw, field
+    assert raw["individualScores"] == {"priceAboveMa": 1, "rsiBelowUpper": 1,
+                                       "forwardPeBelowThreshold": 1, "debtToEquityBelowThreshold": 1}
+    assert raw["technicalScore"]["breakdown"] == {"priceAboveMa": 1, "rsiBelowUpper": 1}
+    assert raw["fundamentalScore"]["breakdown"] == {"forwardPeBelowThreshold": 1,
+                                                    "debtToEquityBelowThreshold": 1}
+    assert raw["rsiOpportunity"]["threshold"] == 30.0
+    data = r.json()["data"]
+    assert data["parameters"]["maPeriod"] == 50
+    assert data["universe"] == "sp500" and data["universeSize"] == 1
+    assert data["pagination"] == {"total": 1, "limit": 100, "offset": 0, "returned": 1, "hasMore": False}
+
+
+def test_get_needs_no_body_and_no_symbols_and_scans_the_whole_universe(env):
+    for s in ("AAA", "BBB", "CCC"):
         env.stocks[s] = (zigzag_up(), 12.0, 0.4)
-    r = env.post(S, json={"universe": "sp500", "universeLimit": 2, "symbols": ["ZZZ"]})
-    d = r.json()["data"]
-    assert [x["symbol"] for x in d["results"]] == ["ZZZ", "AAA", "BBB"]
-    assert d["universe"] == "sp500"
-    assert any("first 2" in n for n in d["notes"])
+    r = scan_get(env, ["AAA", "BBB", "CCC"])  # plain GET, nothing but the (default) universe
+    assert r.status_code == 200
+    assert {x["symbol"] for x in r.json()["data"]["results"]} == {"AAA", "BBB", "CCC"}
+    assert env.calls["stock"] == 3
+    assert r.json()["data"]["summary"]["requested"] == 3
+
+
+def test_old_post_route_is_gone_and_get_is_the_only_method(env):
+    assert env.post(OLD_POST, json={"symbols": ["AAPL"]}).status_code in (404, 405)
+    assert env.post(S, json={}).status_code == 405
+
+
+def test_scanner_configurable_thresholds_via_query_params(env):
+    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
+    r = scan_get(env, ["AAPL"], "forward_pe_threshold=10&debt_to_equity_threshold=0.3&ma_period=30"
+                 "&rsi_period=10&rsi_upper_threshold=40&rsi_opportunity_threshold=20")
+    res = r.json()["data"]["results"][0]
+    assert res["forwardPeBelowThreshold"]["status"] == "failed"
+    assert res["debtToEquityBelowThreshold"]["status"] == "failed"
+    assert res["rsiBelowUpper"]["status"] == "failed"  # RSI > 40
+    assert res["totalScore"] == 1  # only price > 30d MA
+    assert res["classification"] == "weak"
+    assert r.json()["data"]["parameters"] == {
+        "maPeriod": 30, "rsiPeriod": 10, "rsiUpperThreshold": 40.0, "rsiOpportunityThreshold": 20.0,
+        "forwardPeThreshold": 10.0, "debtToEquityThreshold": 0.3}
+
+
+def test_scanner_missing_fundamentals_are_unavailable_not_zero(env):
+    env.stocks["XYZ"] = (zigzag_up(), None, None)
+    res = scan_get(env, ["XYZ"]).json()["data"]["results"][0]
+    assert res["forwardPe"] is None and res["debtToEquity"] is None
+    assert res["forwardPeBelowThreshold"]["status"] == "unavailable"
+    assert res["individualScores"]["forwardPeBelowThreshold"] is None
+    assert res["calculationStatus"] == "partial" and res["scoreComplete"] is False
+    assert res["totalScore"] == 2
+    assert res["technicalScore"]["score"] == 2 and res["fundamentalScore"]["score"] is None
+    assert res["fundamentalScore"]["evaluatedConditions"] == 0
+
+
+def test_scanner_isolates_failures_per_symbol(env):
+    env.stocks.update({"GOOD": (zigzag_up(), 12.0, 0.4), "BOOM": RuntimeError("token=abc123"),
+                       "EMPTY": (None, None, None)})
+    r = scan_get(env, ["GOOD", "BOOM", "EMPTY"])
+    assert r.status_code == 200
+    by = {x["symbol"]: x for x in r.json()["data"]["results"]}
+    assert by["GOOD"]["totalScore"] == 4
+    assert by["BOOM"]["calculationStatus"] == "error" and by["BOOM"]["error"]
+    assert "abc123" not in r.text
+    assert by["EMPTY"]["calculationStatus"] == "unavailable"
+    s = r.json()["data"]["summary"]
+    assert (s["requested"], s["complete"], s["error"], s["unavailable"]) == (3, 1, 1, 1)
+    assert "could not be scored" in r.json()["message"]
+    # unscored stocks are listed last with no rank
+    assert r.json()["data"]["results"][0]["symbol"] == "GOOD"
+    assert by["BOOM"]["rank"] is None and by["BOOM"]["classification"] == "unscored"
+
+
+@pytest.mark.parametrize("query", [
+    "ma_period=1", "rsi_opportunity_threshold=75", "forward_pe_threshold=-5", "rsi_period=x",
+    "min_score=5", "limit=0", "limit=501", "offset=-1", "sort=bogus",
+])
+def test_scanner_query_validation_returns_422_envelope(env, query):
+    r = scan_get(env, ["AAPL"], query)
+    assert r.status_code == 422
+    assert r.json()["success"] is False and r.json()["data"] is None
+    assert env.calls["stock"] == 0
+
+
+def test_scanner_cache_namespace_and_reuse(env):
+    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
+    scan_get(env, ["AAPL"])
+    scan_get(env, ["AAPL"])
+    assert env.calls["stock"] == 1
+    assert env.cache.sets and all(k.startswith("tw:set3:scanner:quantitative") for k in env.cache.sets)
+    assert any(k.startswith("tw:set3:scanner:quantitative_universe:SP500:") for k in env.cache.sets)
+    assert not any(k.startswith("tw:v") for k in env.cache.sets + env.cache.gets)
+    scan_get(env, ["AAPL"], "forward_pe_threshold=11")
+    assert env.calls["stock"] == 2  # different parameters -> different key
+
+
+def test_use_cache_false_bypasses_the_cache(env):
+    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
+    scan_get(env, ["AAPL"], "use_cache=false")
+    scan_get(env, ["AAPL"], "use_cache=false")
+    assert env.calls["stock"] == 2 and not env.cache.sets
+
+
+def test_scanner_survives_redis_failure(env):
+    env.monkeypatch.setattr(scanner_cache, "cache", FakeCache(broken=True))
+    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
+    assert scan_get(env, ["AAPL"]).json()["data"]["results"][0]["totalScore"] == 4
+
+
+# ---- ranking, filters, pagination ---------------------------------------------
+
+
+def _mixed_universe(env):
+    env.stocks.update({
+        "AAA": (zigzag_up(), 12.0, 0.4),   # 4
+        "BBB": (zigzag_up(), 12.0, 0.4),   # 4 (ties with AAA)
+        "CCC": (zigzag_up(), 50.0, 0.4),   # 3
+        "DDD": (zigzag_up(), None, None),  # 2, incomplete
+    })
+    return ["DDD", "CCC", "BBB", "AAA"]
+
+
+def test_results_are_ranked_by_total_score_with_shared_ranks_for_ties(env):
+    r = scan_get(env, _mixed_universe(env))
+    rows = [(x["symbol"], x["totalScore"], x["rank"]) for x in r.json()["data"]["results"]]
+    assert rows == [("AAA", 4, 1), ("BBB", 4, 1), ("CCC", 3, 3), ("DDD", 2, 4)]
+    assert r.json()["data"]["summary"]["scoreDistribution"]["4"] == 2
+
+
+def test_filters_and_symbol_sort(env):
+    symbols = _mixed_universe(env)
+    d = scan_get(env, symbols, "min_score=3").json()["data"]
+    assert [x["symbol"] for x in d["results"]] == ["AAA", "BBB", "CCC"]
+    assert d["pagination"]["total"] == 3
+    d = scan_get(env, symbols, "only_complete=true").json()["data"]
+    assert {x["symbol"] for x in d["results"]} == {"AAA", "BBB", "CCC"}
+    d = scan_get(env, symbols, "sort=symbol").json()["data"]
+    assert [x["symbol"] for x in d["results"]] == ["AAA", "BBB", "CCC", "DDD"]
+    assert d["filtersApplied"]["sort"] == "symbol"
+    # ranks are global (computed before filtering), not per page
+    d = scan_get(env, symbols, "min_score=3").json()["data"]
+    assert [x["rank"] for x in d["results"]] == [1, 1, 3]
+
+
+def test_sector_filter(env):
+    env.stocks["AAA"] = (zigzag_up(), 12.0, 0.4)
+    d = scan_get(env, ["AAA"], "sector=technology", sector="Technology").json()["data"]
+    assert d["pagination"]["total"] == 1
+    d = scan_get(env, ["AAA"], "sector=energy", sector="Technology").json()["data"]
+    assert d["pagination"]["total"] == 0 and d["results"] == []
+
+
+def test_pagination(env):
+    symbols = _mixed_universe(env)
+    d = scan_get(env, symbols, "limit=2&offset=0").json()["data"]
+    assert [x["symbol"] for x in d["results"]] == ["AAA", "BBB"]
+    assert d["pagination"] == {"total": 4, "limit": 2, "offset": 0, "returned": 2, "hasMore": True}
+    d = scan_get(env, symbols, "limit=2&offset=2").json()["data"]
+    assert [x["symbol"] for x in d["results"]] == ["CCC", "DDD"]
+    assert d["pagination"]["hasMore"] is False
+    d = scan_get(env, symbols, "limit=2&offset=10").json()["data"]
+    assert d["results"] == [] and d["pagination"]["total"] == 4
+
+
+def test_more_than_100_stocks_are_scanned(env):
+    """The old POST was capped at 100 symbols; the automatic universe scan is not."""
+    symbols = [f"S{i:03d}" for i in range(130)]
+    for s in symbols:
+        env.stocks[s] = (zigzag_up(), 12.0, 0.4)
+    d = scan_get(env, symbols, "limit=500").json()["data"]
+    assert d["summary"]["requested"] == 130 and d["pagination"]["total"] == 130
+    assert env.calls["stock"] == 130
+
+
+# ---- universe handling -----------------------------------------------------------
 
 
 def test_unknown_universe_is_404(env):
-    r = env.post(S, json={"universe": "nope"})
+    r = env.get(S + "?universe=nope")
     assert r.status_code == 404 and "Unknown universe" in r.json()["message"]
 
 
-def test_empty_universe_without_symbols_is_503_with_clear_message(env):
+def test_empty_universe_is_503_with_clear_message(env):
     _patch_universe(env, [])
-    r = env.post(S, json={"universe": "sp500"})
+    r = env.get(S)
     assert r.status_code == 503 and "not been ingested" in r.json()["message"]
-
-
-def test_empty_universe_with_explicit_symbols_still_scans_them(env):
-    _patch_universe(env, [])
-    env.stocks["AAPL"] = (zigzag_up(), 12.0, 0.4)
-    r = env.post(S, json={"universe": "sp500", "symbols": ["AAPL"]})
-    assert r.status_code == 200 and r.json()["data"]["results"][0]["symbol"] == "AAPL"
-    assert any("not ingested" in n for n in r.json()["data"]["notes"])
 
 
 # ===========================================================================
@@ -627,8 +716,11 @@ def test_only_additive_routes_were_added_to_the_application():
         ("GET", "/api/etfs/{symbol}/strategies/regime_set3"),
         ("GET", "/api/etfs/{symbol}/strategies/calendar_set3"),
         ("GET", "/api/etfs/{symbol}/strategies/portfolio_set3"),
-        ("POST", "/api/scanners/quantitative_set3"),
+        # Stock Scanner / Quantitative Set 3 (composite scoring + dividend screener): the former
+        # POST /api/scanners/quantitative_set3 was migrated to GET on the same path
+        ("GET", "/api/scanners/quantitative_set3"),
     }
+    assert not {r for r in current if r[0] == "POST"} - {r for r in ORIGINAL_ROUTES if r[0] == "POST"}
 
 
 def test_existing_strategies_endpoint_is_still_served_by_the_original_router():
@@ -736,7 +828,7 @@ def setup_world(n=2500, seed=11, effect=None, setup_prob=0.06):
 
 
 def test_new_strategies_are_registered_in_the_existing_set3_category_registries():
-    assert list(CATEGORY_REGISTRIES["technical"]) == [RSI_MACD_ID]
+    assert list(CATEGORY_REGISTRIES["technical"]) == [RSI_MACD_ID, "moving_average_cross"]
     assert list(CATEGORY_REGISTRIES["quantitative"]) == [RAND_ID, BAYES_ID, SPC_ID]
     assert CATEGORY_REGISTRIES["technical"][RSI_MACD_ID].category == "technical"
     assert CATEGORY_REGISTRIES["quantitative"][BAYES_ID].category == "quantitative"
@@ -1348,7 +1440,7 @@ def test_technical_set3_exposes_the_rsi_macd_strategy_with_configurable_paramete
     assert r.status_code == 200, r.text
     d = r.json()["data"]
     assert d["category"] == "technical" and d["setName"] == "set3"
-    assert [s["key"] for s in d["registeredStrategies"]] == [RSI_MACD_ID]
+    assert [s["key"] for s in d["registeredStrategies"]] == [RSI_MACD_ID, "moving_average_cross"]
     s = d["strategies"]["rsiMacdStrategy"]
     for field in ("strategyId", "name", "category", "description", "parameters", "rules", "current",
                   "summary", "signals", "historicalOutcomes", "chartData", "interpretation",
@@ -1383,7 +1475,7 @@ def test_quantitative_set3_exposes_bayesian_and_control_chart_models(env):
     r = env.get(Q + "?" + FAST + "bayes_horizon_days=2&bayes_seed=5&spc_window=40&spc_rules=1,2,5")
     assert r.status_code == 200, r.text
     d = r.json()["data"]
-    assert [s["key"] for s in d["registeredStrategies"]] == [RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID]
+    assert [s["key"] for s in d["registeredStrategies"]] == [RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID, "short_iron_condor", "compound_growth_calculator"]
     st = d["strategies"]
     assert st["randomizedInvestmentSimulation"] is not None  # existing strategy preserved
     b = st["bayesianReturnRiskModel"]

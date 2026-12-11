@@ -4,6 +4,7 @@ Recharts PerformancePoint shape (constants/etf-performance-series.ts).
 """
 
 from app.schemas.common import CamelModel
+from app.schemas.etf_analysis import DatedMetric, EtfMetric, OptionsAnalysis
 
 
 class Holding(CamelModel):
@@ -60,3 +61,13 @@ class EtfDetails(CamelModel):
     risk_metrics: RiskMetrics
     education: str
     related_symbols: list[str]
+
+    # ETF Data Analysis (additive; all optional so older cached payloads still validate)
+    high52_week: DatedMetric | None = None
+    low52_week: DatedMetric | None = None
+    average_volume30_day: EtfMetric | None = None
+    average_volume90_day: EtfMetric | None = None
+    aum_source: str | None = None  # where `aum` came from (registry vs live provider)
+    dividend_yield_source: str | None = None
+    options: OptionsAnalysis | None = None  # only with include_options=true
+    data_notes: list[str] = []

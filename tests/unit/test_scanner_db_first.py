@@ -2,7 +2,7 @@
 Tests for the Set 3 quantitative scanner's database-first inputs and its
 missing / invalid / not-applicable / failed-calculation labelling.
 
-POST /api/scanners/quantitative_set3 is exercised through the real router with
+GET /api/scanners/quantitative_set3 (scanner=technical_fundamental_composite_scoring) is exercised through the real router with
 in-memory SQLite; yfinance functions are replaced by counting fakes so every
 test can assert whether Yahoo was (or, more importantly, was NOT) called.
 The scoring RULES are unchanged - these tests pin that too.
@@ -10,6 +10,8 @@ The scoring RULES are unchanged - these tests pin that too.
 
 import datetime
 import json
+import types
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -142,8 +144,16 @@ def make_client(session_factory):
     return build
 
 
-def scan(client, symbols, **body):
-    r = client.post(S, json={"symbols": symbols, "useCache": False, **body})
+def scan(client, symbols, **params):
+    """GET scan of a (patched) universe made of ``symbols``; the endpoint has no symbol input."""
+    members = [types.SimpleNamespace(symbol=s, name=f"{s} Inc.", sector=None, industry=None)
+               for s in symbols]
+
+    async def fake_universe(db, key):
+        return members
+
+    with patch.object(scanners_set3.scanner_universe, "get_stock_universe", fake_universe):
+        r = client.get(S, params={"use_cache": "false", "limit": 500, **params})
     assert r.status_code == 200, r.text
     return r.json()
 

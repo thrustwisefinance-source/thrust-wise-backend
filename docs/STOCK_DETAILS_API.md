@@ -6,7 +6,7 @@
 |---|---|---|
 | `GET /api/scanners/stocks` | Paginated listing with full details per stock (default `limit` 25, max 500) | `stock_universe_members`, `stock_fundamentals_snapshots`, `daily_prices` |
 | `GET /api/scanners/stocks/{symbol}` | Complete available details for one stock | `stock_fundamentals_snapshots`, `daily_prices`, `stock_universe_members` |
-| `POST /api/scanners/quantitative_set3` | Technical-Fundamental Composite Scoring (0-4) | `daily_prices`, `stock_fundamentals_snapshots`; Yahoo only as fallback |
+| `GET /api/scanners/quantitative_set3` | Stock Scanner / Quantitative Set 3. `scanner=technical_fundamental_composite_scoring` (default; replaces the former `POST` on the same path) or `scanner=dividend_stock_screener` | `daily_prices`, `stock_fundamentals_snapshots`; yfinance only as bounded fallback |
 
 ## Response of `GET /stocks/{symbol}`
 
@@ -50,7 +50,20 @@ per process. Background refreshes update fundamentals only; `daily_prices` is fi
 * The nightly/admin bulk refresh (`POST /api/admin/scanners/refresh`) now fills the new columns too.
 * `STOCK_DETAILS_ON_DEMAND_REFRESH=false` makes the endpoint strictly read-only.
 
-## Set 3 scanner (`quantitative_set3`)
+## Set 3 scanners
+
+### Technical-Fundamental Composite Scoring (GET)
+
+`GET /api/scanners/quantitative_set3?scanner=technical_fundamental_composite_scoring&universe=sp500&ma_period=50&rsi_period=14&rsi_upper_threshold=70&forward_pe_threshold=20&debt_to_equity_threshold=1&min_score=3&only_complete=false&sector=&sort=rank&limit=100&offset=0`
+scans the whole stored universe (no symbol list, no request body) and returns ranked, paginated results with
+`rank`, company data, `classification`, `technicalScore`, `fundamentalScore` and the unchanged four-condition score.
+
+### Dividend Stock Screener
+
+`GET /api/scanners/quantitative_set3?scanner=dividend_stock_screener&universe=sp500&min_yield=2&max_payout_ratio=70&min_dividend_growth=3&min_consistency_years=5&dividend_payers_only=true&sustainability=strong&cut_risk=low&sort=score&limit=100`
+(DB-first, yfinance only; stored dividend history is limited to the 20 most recent payments).
+
+### Details of the composite scoring (`quantitative_set3`)
 
 Scoring rules and thresholds are unchanged (price > MA, RSI < 70, forward P/E < 20, D/E < 1, strict "below";
 RSI < 30 stays a separate flag). `calculationVersion` is `tfcs-1.1.0` so cached 1.0.0 entries are not reused.

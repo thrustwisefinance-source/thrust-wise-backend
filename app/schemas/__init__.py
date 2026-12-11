@@ -8,6 +8,7 @@ from app.schemas.compare import (
     EtfComparisonEntry,
 )
 from app.schemas.dashboard import DashboardMover, DashboardSummary, MarketIndex
+from app.schemas.etf_analysis import EtfMetric
 from app.schemas.etf_details import (
     EtfDetails,
     Holding,

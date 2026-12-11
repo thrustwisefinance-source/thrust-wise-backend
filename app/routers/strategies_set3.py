@@ -13,6 +13,12 @@ Adds strategies next to the existing ``randomized_investment_simulation``:
     statistical_control_chart_strategy  (Quantitative -> Statistical Process
                                          Control; registry strategy, ``spc_*`` params)
 
+plus two opt-in strategies selected explicitly with ``?strategies=...``:
+
+    short_iron_condor (option payoff, internal subtype "options_based")  -> ``ic_*`` params
+    compound_growth_calculator (a financial projection: uses no ETF data, no price
+        history and no database; the symbol in the URL is only the route key)  -> ``cg_*`` params
+
 HOW THIS COEXISTS WITH app/routers/strategy_set3.py
 The repository's registry-based Set 3 router already serves this exact path
 (and the other four ``*_set3`` category paths, which stay untouched and keep
@@ -59,7 +65,11 @@ from app.schemas.strategies_set3 import (
     QUANTITATIVE_SET3_STRATEGY_KEYS,
     RANDOMIZED_STRATEGY_ID,
     AsymmetricVolatilityParams,
+    COMPOUND_GROWTH_ID,
+    CompoundGrowthParams,
+    CompoundGrowthResult,
     FedModelParams,
+    OPT_IN_STRATEGY_KEYS,
     QuantitativeSet3ExtendedResponse,
     QuantitativeSet3ExtendedStrategies,
 )
@@ -78,13 +88,25 @@ from app.strategies.set_3_strategies.quantitative_models import (
     asymmetric_volatility_persistence as avp,
 )
 from app.strategies.set_3_strategies.quantitative_models import (
+    compound_growth,
+)
+from app.strategies.set_3_strategies.quantitative_models import (
     fed_model_relative_valuation as fed,
+)
+from app.strategies.set_3_strategies.quantitative_models import (
+    short_iron_condor as ic,
 )
 from app.strategies.set_3_strategies.schemas.quantitative import (
     AVP_STRATEGY_ID,
     FED_STRATEGY_ID,
+    SHORT_IRON_CONDOR_ID,
     AsymmetricVolatilityResult,
+    ContributionFrequency,
+    CompoundingFrequency,
+    ContributionTiming,
     FedModelResult,
+    ShortIronCondorParams,
+    ShortIronCondorResult,
 )
 from app.strategies.set_3_strategies.services import cache_service, data_service
 
@@ -96,11 +118,15 @@ CATEGORY = "quantitative"
 # The Fed Model uses live provider data (P/E snapshot + Treasury series), so its
 # cached result expires sooner than the price-date-keyed AVP result.
 FED_CACHE_TTL_SECONDS = 6 * 3600
+# Option quotes are delayed snapshots that move during the day: keep them only briefly.
+IC_CACHE_TTL_SECONDS = 300
 
 _TITLES = {
     RANDOMIZED_STRATEGY_ID: "Randomized Investment Simulation (Antifragility Experiment)",
     AVP_STRATEGY_ID: avp.DESCRIPTOR.name,
     FED_STRATEGY_ID: fed.DESCRIPTOR.name,
+    SHORT_IRON_CONDOR_ID: ic.DESCRIPTOR.name,
+    COMPOUND_GROWTH_ID: "Compound Growth Calculator",
     BAYESIAN_STRATEGY_ID: BAYES_NAME,
     CONTROL_CHART_STRATEGY_ID: SPC_NAME,
 }
@@ -112,8 +138,10 @@ StrategiesQuery = Annotated[
     Query(
         description=(
             "Comma-separated strategy keys to run (default: all of "
-            + ", ".join(QUANTITATIVE_SET3_STRATEGY_KEYS)
-            + ")."
+            + ", ".join(k for k in QUANTITATIVE_SET3_STRATEGY_KEYS if k not in OPT_IN_STRATEGY_KEYS)
+            + "). Options-based strategies ("
+            + ", ".join(OPT_IN_STRATEGY_KEYS)
+            + ") run only when listed explicitly."
         )
     ),
 ]
@@ -184,6 +212,93 @@ def fed_params(
         raise _validation_error(exc) from exc
 
 
+def _parse_compare_returns(raw: str | None) -> list[float]:
+    if not raw:
+        return []
+    values: list[float] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            values.append(float(part))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"cg_compare_returns: '{part}' is not a number"
+            ) from exc
+    return values
+
+
+def cg_params(
+    cg_initial_investment: float = Query(0.0, ge=0, le=1e12, description="Starting amount (0 is allowed)"),
+    cg_target_amount: float | None = Query(None, gt=0, le=1e13, description="Optional goal amount"),
+    cg_annual_return: float = Query(7.0, gt=-100, le=100, description="Expected nominal annual return in percent (7 = 7 %)"),
+    cg_annual_contribution: float = Query(0.0, ge=0, le=1e11, description="Total added per year, split over cg_contribution_frequency (0 is allowed)"),
+    cg_years: int = Query(10, ge=1, le=100, description="Investment duration in years"),
+    cg_contribution_frequency: ContributionFrequency = Query("annual", description="annual | semi_annual | quarterly | monthly"),
+    cg_compounding_frequency: CompoundingFrequency = Query("annual", description="annual | semi_annual | quarterly | monthly | daily"),
+    cg_contribution_timing: ContributionTiming = Query("end", description="end = payments at the end of each period, start = at the start"),
+    cg_compare_returns: str | None = Query(None, description="Optional comma-separated extra annual returns (%) to compare, at most 5, e.g. 5,9"),
+) -> CompoundGrowthParams:
+    try:
+        return CompoundGrowthParams(
+            initial_investment=cg_initial_investment,
+            target_amount=cg_target_amount,
+            annual_return=cg_annual_return,
+            annual_contribution=cg_annual_contribution,
+            years=cg_years,
+            contribution_frequency=cg_contribution_frequency,
+            compounding_frequency=cg_compounding_frequency,
+            contribution_timing=cg_contribution_timing,
+            compare_returns=_parse_compare_returns(cg_compare_returns),
+        )
+    except ValidationError as exc:
+        raise _validation_error(exc) from exc
+
+
+def ic_params(
+    ic_expiration: str | None = Query(None, description="Option expiration YYYY-MM-DD (default: the listed expiry closest to ic_target_dte)"),
+    ic_underlying_price: float | None = Query(None, gt=0, description="Underlying price (default: latest stored close)"),
+    ic_long_put_strike: float | None = Query(None, gt=0, description="Lower put strike (bought)"),
+    ic_short_put_strike: float | None = Query(None, gt=0, description="Higher put strike (sold)"),
+    ic_short_call_strike: float | None = Query(None, gt=0, description="Lower call strike (sold)"),
+    ic_long_call_strike: float | None = Query(None, gt=0, description="Higher call strike (bought)"),
+    ic_long_put_premium: float | None = Query(None, ge=0, description="Premium per share; omit to use the market quote"),
+    ic_short_put_premium: float | None = Query(None, ge=0, description="Premium per share; omit to use the market quote"),
+    ic_short_call_premium: float | None = Query(None, ge=0, description="Premium per share; omit to use the market quote"),
+    ic_long_call_premium: float | None = Query(None, ge=0, description="Premium per share; omit to use the market quote"),
+    ic_contracts: int = Query(1, ge=1, le=100_000, description="Number of contracts"),
+    ic_multiplier: int = Query(100, ge=1, le=10_000, description="Contract multiplier (shares per contract)"),
+    ic_pricing: Literal["natural", "mid"] = Query("natural", description="natural = sell at bid / buy at ask; mid = bid/ask midpoint"),
+    ic_target_dte: int = Query(30, ge=1, le=730, description="Days to expiration targeted when ic_expiration is omitted"),
+    ic_short_distance_pct: float = Query(5.0, gt=0, le=50, description="Auto strike selection: short strikes at least this % away from the underlying"),
+    ic_wing_width: float | None = Query(None, gt=0, description="Auto strike selection: wing width in price units (default: next listed strike)"),
+    ic_payoff_points: int = Query(41, ge=5, le=401, description="Points in the payoff curve"),
+) -> ShortIronCondorParams:
+    try:
+        return ShortIronCondorParams(
+            expiration=ic_expiration,
+            underlying_price=ic_underlying_price,
+            long_put_strike=ic_long_put_strike,
+            short_put_strike=ic_short_put_strike,
+            short_call_strike=ic_short_call_strike,
+            long_call_strike=ic_long_call_strike,
+            long_put_premium=ic_long_put_premium,
+            short_put_premium=ic_short_put_premium,
+            short_call_premium=ic_short_call_premium,
+            long_call_premium=ic_long_call_premium,
+            contracts=ic_contracts,
+            multiplier=ic_multiplier,
+            pricing=ic_pricing,
+            target_dte=ic_target_dte,
+            short_distance_pct=ic_short_distance_pct,
+            wing_width=ic_wing_width,
+            payoff_points=ic_payoff_points,
+        )
+    except ValidationError as exc:
+        raise _validation_error(exc) from exc
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -191,7 +306,7 @@ def fed_params(
 
 def _select(csv: str | None) -> list[str]:
     if not csv:
-        return list(QUANTITATIVE_SET3_STRATEGY_KEYS)
+        return [k for k in QUANTITATIVE_SET3_STRATEGY_KEYS if k not in OPT_IN_STRATEGY_KEYS]
     keys = [k.strip() for k in csv.split(",") if k.strip()]
     unknown = [k for k in keys if k not in QUANTITATIVE_SET3_STRATEGY_KEYS]
     if unknown:
@@ -286,6 +401,55 @@ async def _run_fed(
     )
 
 
+async def _run_short_iron_condor(
+    db: AsyncSession, symbol: str, params: ShortIronCondorParams
+) -> ShortIronCondorResult:
+    async def run() -> ShortIronCondorResult:
+        today = data_service.utc_today()
+        theoretical = params.long_put_strike is not None and all(
+            v is not None
+            for v in (params.long_put_premium, params.short_put_premium,
+                      params.short_call_premium, params.long_call_premium)
+        )
+        frame = None if (theoretical or params.underlying_price is not None) else (
+            await data_service.load_etf_price_frame(db, symbol)
+        )
+        spot = spot_as_of = None
+        if frame is not None and not frame.empty:
+            spot = float(frame["price"].iloc[-1])
+            spot_as_of = frame.index[-1].date().isoformat()
+        spot_source = "latest stored adjusted close" if spot is not None else None
+
+        key = None
+        if not theoretical:
+            key = cache_service.strategy_cache_key(
+                CATEGORY, symbol, (spot_as_of or today.isoformat()),
+                cache_service.strategy_fingerprint(
+                    SHORT_IRON_CONDOR_ID, params, ic.CALCULATION_VERSION,
+                    extra={"snapshot_date": today.isoformat()},
+                ),
+            )
+            cached = await cache_service.get_cached(key)
+            if cached is not None:
+                try:
+                    return ShortIronCondorResult.model_validate(cached)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Ignoring unreadable Set 3 cache entry %s", key)
+        result = await ic.run_short_iron_condor(
+            symbol, params, spot=spot, spot_source=spot_source, spot_as_of=spot_as_of, today=today
+        )
+        if key is not None and result.calculation_status in ("ok", "partial"):
+            await cache_service.set_cached(
+                key, result.model_dump(mode="json", by_alias=False), ttl=IC_CACHE_TTL_SECONDS
+            )
+        return result
+
+    return await run_isolated(
+        ic.DESCRIPTOR, run,
+        lambda msg: ic.unavailable_result(symbol, params, msg, status="error", error=msg),
+    )
+
+
 async def _run_randomized(
     db: AsyncSession, symbol: str, sim: RandomizedSimulationParams
 ) -> tuple[object | None, str | None]:
@@ -339,11 +503,17 @@ async def get_quantitative_set3_with_articles(
     fed_p: FedModelParams = Depends(fed_params),
     bayes_p: BayesianParams = Depends(bayesian_params),
     spc_p: ControlChartParams = Depends(control_chart_params),
+    ic_p: ShortIronCondorParams = Depends(ic_params),
+    cg_p: CompoundGrowthParams = Depends(cg_params),
     db: AsyncSession = Depends(get_db),
 ):
     """Set 3 quantitative strategies: Randomized Investment Simulation (existing),
     Asymmetric Volatility Persistence, Fed Model Relative Valuation, Bayesian Return
-    and Risk Model (``bayes_*``) and Statistical Control Chart Strategy (``spc_*``)."""
+    and Risk Model (``bayes_*``) and Statistical Control Chart Strategy (``spc_*``).
+
+    Opt-in (``strategies=...``): ``short_iron_condor`` (``ic_*`` parameters; options-based, may
+    query the option chain) and ``compound_growth_calculator`` (``cg_*`` parameters; a pure
+    projection that needs no ETF data)."""
     meta = resolve_meta(symbol)  # 404 for unknown symbols, as everywhere else
     selected = _select(strategies)
     out = QuantitativeSet3ExtendedStrategies()
@@ -355,6 +525,14 @@ async def get_quantitative_set3_with_articles(
         out.asymmetric_volatility_persistence = await _run_avp(db, meta.symbol, avp_p)
     if FED_STRATEGY_ID in selected:
         out.fed_model_relative_valuation = await _run_fed(db, meta, fed_p)
+    if SHORT_IRON_CONDOR_ID in selected:
+        out.short_iron_condor = await _run_short_iron_condor(db, meta.symbol, ic_p)
+    if COMPOUND_GROWTH_ID in selected:
+        try:
+            out.compound_growth_calculator = await asyncio.to_thread(compound_growth.calculate, cg_p)
+        except Exception:  # noqa: BLE001 - isolation boundary, like every other strategy
+            logger.exception("Compound growth calculation failed")
+            unavailable[COMPOUND_GROWTH_ID] = "Computation failed; please try again later."
     registry_keys = [k for k in REGISTRY_STRATEGY_IDS if k in selected]
     if registry_keys:
         values, reasons = await _run_registry_strategies(
@@ -373,6 +551,7 @@ async def get_quantitative_set3_with_articles(
     for key, res in (
         (AVP_STRATEGY_ID, out.asymmetric_volatility_persistence),
         (FED_STRATEGY_ID, out.fed_model_relative_valuation),
+        (SHORT_IRON_CONDOR_ID, out.short_iron_condor),
     ):
         # No calculated numbers (unavailable / not applicable / error / partial-without-
         # core-values) -> tell the client why, same convention as the existing router.
@@ -390,5 +569,8 @@ async def get_quantitative_set3_with_articles(
         strategies=out,
         unavailable=unavailable,
     )
+    cg_result = out.compound_growth_calculator
     message = "; ".join(f"{k}: {v}" for k, v in unavailable.items()) or None
+    if message is None and cg_result is not None and cg_p.target_amount is not None:
+        message = cg_result.target.message
     return ApiResponse(data=data, message=message)

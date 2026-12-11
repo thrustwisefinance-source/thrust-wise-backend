@@ -1,3 +1,4 @@
+import datetime
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -7,7 +8,7 @@ from app.constants import BENCHMARK_SYMBOL, ETF_REGISTRY, FILTER_CATEGORIES
 from app.database import get_db
 from app.routers.deps import load_prices, require_prices, resolve_meta
 from app.schemas import ApiResponse, EtfDetails, EtfQuote, EtfSnapshot, PerformancePoint
-from app.services import analytics, cache
+from app.services import analytics, cache, etf_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +58,28 @@ async def list_etfs(
     return ApiResponse(data=snapshots, message=message)
 
 
+# Live provider fields (AUM, yield) and option quotes move during the day, so those variants
+# of the details payload are cached briefly.
+DETAILS_EXTENDED_CACHE_TTL_SECONDS = 900
+
+
 @router.get("/{symbol}", response_model=ApiResponse[EtfDetails])
-async def get_etf_details(symbol: str, db: AsyncSession = Depends(get_db)):
+async def get_etf_details(
+    symbol: str,
+    live: bool = Query(False, description="Refresh assets under management and dividend yield from the data provider (falls back to the static registry values)"),
+    include_options: bool = Query(False, description="Add options metrics: expirations, put/call contracts, open interest and volume"),
+    options_expirations: int = Query(1, ge=1, le=etf_analysis.MAX_OPTION_EXPIRATIONS, description="How many of the nearest expirations the options metrics cover"),
+    db: AsyncSession = Depends(get_db),
+):
+    """ETF details. Besides the existing fields (price, returns, risk metrics, holdings, ...)
+    it carries the ETF Data Analysis fields: 52-week high/low, 30/90-day average volume and the
+    source of ``aum`` / ``dividend_yield``; ``live`` and ``include_options`` opt in to provider data."""
     meta = resolve_meta(symbol)
 
+    extended = live or include_options
     cache_key = f"tw:v1:details:{meta.symbol}"
+    if extended:
+        cache_key += f":x:{int(live)}:{options_expirations if include_options else 0}"
     cached = await cache.get_json(cache_key)
     if cached is not None:
         return ApiResponse(data=cached)
@@ -75,7 +93,17 @@ async def get_etf_details(symbol: str, db: AsyncSession = Depends(get_db)):
     )
 
     details = analytics.compute_details(meta, prices, benchmark)
-    await cache.set_json(cache_key, details)
+    details.update(
+        await etf_analysis.build_extras(
+            meta, prices, live=live, include_options=include_options,
+            options_expirations=options_expirations,
+            today=datetime.datetime.now(datetime.timezone.utc).date(),
+        )
+    )
+    if extended:
+        await cache.set_json(cache_key, details, ttl=DETAILS_EXTENDED_CACHE_TTL_SECONDS)
+    else:
+        await cache.set_json(cache_key, details)
     return ApiResponse(data=details)
 
 

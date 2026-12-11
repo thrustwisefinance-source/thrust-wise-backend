@@ -1,7 +1,7 @@
 """
 Set 3 strategy endpoints (independent of routers/strategy.py).
 
-    GET /api/etfs/{symbol}/strategies/technical_set3
+    GET /api/etfs/{symbol}/strategies/technical_set3   (rsi_macd_strategy, moving_average_cross)
     GET /api/etfs/{symbol}/strategies/quantitative_set3
     GET /api/etfs/{symbol}/strategies/regime_set3
     GET /api/etfs/{symbol}/strategies/calendar_set3
@@ -40,9 +40,11 @@ from app.models import DailyPrice
 from app.routers.deps import load_prices, resolve_meta
 from app.schemas.common import ApiResponse
 from app.schemas.strategy_set3 import (
+    MA_CROSS_ID,
     BayesianParams,
     CalendarSet3Response,
     ControlChartParams,
+    MaCrossParams,
     PortfolioSet3Response,
     QuantitativeSet3Response,
     RandomizedSimulationParams,
@@ -307,6 +309,25 @@ def rsi_macd_params(
         raise _params_error(exc) from exc
 
 
+def ma_cross_params(
+    short_period: int = Query(60, ge=2, le=400, description="Moving Average Cross: short moving-average period (days)"),
+    long_period: int = Query(200, ge=3, le=1000, description="Moving Average Cross: long moving-average period (days); must exceed short_period"),
+    ma_type: Literal["sma", "ema"] = Query("sma", description="Moving Average Cross: simple or exponential averages"),
+    ma_max_signals: int = Query(50, ge=0, le=500, description="Moving Average Cross: most recent crossovers returned"),
+    ma_series_points: int = Query(250, ge=10, le=5000, description="Moving Average Cross: most recent bars returned in chartData"),
+) -> MaCrossParams:
+    try:
+        return MaCrossParams(
+            short_period=short_period,
+            long_period=long_period,
+            ma_type=ma_type,
+            max_signals=ma_max_signals,
+            series_points=ma_series_points,
+        )
+    except ValidationError as exc:
+        raise _params_error(exc) from exc
+
+
 def bayesian_params(
     bayes_horizon_days: int = Query(1, ge=1, le=20, description="Outcome horizon: return from the setup day's close to the close N trading days later"),
     bayes_setup_direction: Literal["up", "down", "any"] = Query("up", description="Opening-gap direction that defines the setup"),
@@ -386,18 +407,27 @@ async def get_technical_set3(
     symbol: str,
     strategies: StrategiesQuery = None,
     rsi_macd: RsiMacdParams = Depends(rsi_macd_params),
+    ma_cross: MaCrossParams = Depends(ma_cross_params),
     db: AsyncSession = Depends(get_db),
 ):
     """Set 3 technical strategies (indicators, price action, trend). The RSI / MACD
-    parameters above apply to ``rsi_macd_strategy``."""
+    parameters apply to ``rsi_macd_strategy``; ``short_period`` / ``long_period`` / ``ma_*``
+    apply to ``moving_average_cross`` (select it with ``?strategies=moving_average_cross``)."""
     return await _run_category(
-        "technical", symbol, db, strategies, {"rsi_macd_strategy": rsi_macd}
+        "technical",
+        symbol,
+        db,
+        strategies,
+        {"rsi_macd_strategy": rsi_macd, MA_CROSS_ID: ma_cross},
     )
 
 
 @router.get(
     "/{symbol}/strategies/quantitative_set3",
     response_model=ApiResponse[QuantitativeSet3Response],
+    # Shadowed at runtime by the superset route in routers/strategies_set3.py (registered first).
+    # Hidden from the schema so Swagger documents the route that actually answers requests.
+    include_in_schema=False,
 )
 async def get_quantitative_set3(
     symbol: str,

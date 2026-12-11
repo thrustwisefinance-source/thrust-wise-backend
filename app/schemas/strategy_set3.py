@@ -378,6 +378,109 @@ class RsiMacdResult(Set3AnalysisBase):
 
 
 # ---------------------------------------------------------------------------
+# Moving Average Cross (Technical)
+# ---------------------------------------------------------------------------
+
+MA_CROSS_ID = "moving_average_cross"
+
+
+class MaCrossParams(CamelModel):
+    """Validated parameters (built from query params by the router)."""
+
+    short_period: int = Field(60, ge=2, le=400)
+    long_period: int = Field(200, ge=3, le=1000)
+    ma_type: Literal["sma", "ema"] = "sma"
+    # Most recent crossovers returned in ``crossovers``.
+    max_signals: int = Field(50, ge=0, le=500)
+    # Most recent bars returned in chartData.
+    series_points: int = Field(250, ge=10, le=5000)
+
+    @model_validator(mode="after")
+    def _validate(self) -> "MaCrossParams":
+        if self.short_period >= self.long_period:
+            raise ValueError("short_period must be smaller than long_period")
+        return self
+
+
+class MaCrossParameters(CamelModel):
+    short_period: int
+    long_period: int
+    ma_type: str
+    max_signals: int
+    series_points: int
+    price_basis: str
+    ma_method: str
+
+
+class MaCrossEvent(CamelModel):
+    date: str
+    signal: Literal["bullish", "bearish"]
+    price: float
+    short_ma: float | None = None
+    long_ma: float | None = None
+    bars_since_previous_crossover: int | None = None
+
+
+class MaCrossCurrent(CamelModel):
+    date: str
+    previous_date: str
+    close: float
+    short_ma: float
+    long_ma: float
+    previous_short_ma: float
+    previous_long_ma: float
+    spread: float  # short MA - long MA
+    spread_pct: float  # spread as % of the long MA
+    previous_spread: float
+    # The CURRENT relationship between the two averages. It is NOT a crossover:
+    # a crossover is only reported in ``latestCrossover`` / ``crossovers``.
+    trend: Literal["bullish", "bearish", "neutral"]
+    price_vs_short_ma_pct: float
+    price_vs_long_ma_pct: float
+    price_position: Literal["above_both", "between", "below_both"]
+    crossover_on_latest_bar: bool
+    bars_since_crossover: int | None = None
+
+
+class MaCrossSummary(CamelModel):
+    bars_evaluated: int
+    first_date: str
+    last_date: str
+    bullish_crossovers: int
+    bearish_crossovers: int
+    bars_bullish: int
+    bars_bearish: int
+
+
+class MaCrossOutcome(CamelModel):
+    signal: Literal["bullish", "bearish"]
+    horizon_bars: int
+    observations: int
+    mean_return_pct: float | None = None
+    median_return_pct: float | None = None
+    positive_share_pct: float | None = None
+
+
+class MaCrossChartPoint(CamelModel):
+    date: str
+    price: float
+    short_ma: float | None = None
+    long_ma: float | None = None
+    signal: Literal["bullish", "bearish"] | None = None
+
+
+class MaCrossResult(Set3AnalysisBase):
+    category: Literal["technical"] = "technical"
+    parameters: MaCrossParameters
+    current: MaCrossCurrent
+    latest_crossover: MaCrossEvent | None = None
+    crossovers: list[MaCrossEvent]
+    summary: MaCrossSummary
+    historical_outcomes: list[MaCrossOutcome]
+    chart_data: list[MaCrossChartPoint]
+
+
+# ---------------------------------------------------------------------------
 # Bayesian Return & Risk Model (Quantitative)
 # ---------------------------------------------------------------------------
 
@@ -714,6 +817,7 @@ class ControlChartResult(Set3AnalysisBase):
 
 class TechnicalSet3Strategies(CamelModel):
     rsi_macd_strategy: RsiMacdResult | None = None
+    moving_average_cross: MaCrossResult | None = None
 
 
 class QuantitativeSet3Strategies(CamelModel):

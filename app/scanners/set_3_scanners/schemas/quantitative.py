@@ -183,3 +183,72 @@ class ScannerResponse(CamelModel):
     results: list[StockScoreResult]
     summary: ScanSummary
     notes: list[str] = []
+
+
+# ===========================================================================
+# GET /api/scanners/quantitative_set3 (scanner=technical_fundamental_composite_scoring)
+#   (automatic, CANSLIM-style universe scan - no request body, no symbol list)
+#
+# The per-stock scoring models above are reused UNCHANGED. ``RankedStockScore``
+# only ADDS presentation fields (company name, rank, classification and the
+# technical / fundamental sub-scores) on top of ``StockScoreResult``; the
+# scoring formulas live in services/scoring_service.py and are not touched.
+# ===========================================================================
+
+Classification = Literal["strong", "favorable", "mixed", "weak", "poor", "unscored"]
+
+
+class GroupScore(CamelModel):
+    """Sub-score of one family of conditions (technical or fundamental)."""
+
+    score: int | None = None  # None = none of the group's conditions could be evaluated
+    max_score: int = 2
+    evaluated_conditions: int = 0
+    # condition name -> 1 / 0 / None (None = not evaluated); same values as individualScores
+    breakdown: dict[str, int | None] = {}
+
+
+class RankedStockScore(StockScoreResult):
+    company_name: str | None = None
+    sector: str | None = None
+    industry: str | None = None
+    # Competition ranking on total_score (ties share a rank); None = not scored.
+    rank: int | None = None
+    classification: Classification = "unscored"
+    technical_score: GroupScore = GroupScore()
+    fundamental_score: GroupScore = GroupScore()
+
+
+class CompositeFilters(CamelModel):
+    min_score: int | None = None
+    only_complete: bool = False
+    sector: str | None = None
+    industry: str | None = None
+    sort: Literal["rank", "symbol"] = "rank"
+
+
+class Pagination(CamelModel):
+    total: int  # matches after filters
+    limit: int
+    offset: int
+    returned: int
+    has_more: bool
+
+
+class CompositeScanResponse(CamelModel):
+    scanner_id: str = SCANNER_ID
+    scanner_name: str = "Technical-Fundamental Composite Scoring"
+    category: str = "quantitative"
+    calculation_version: str
+    as_of: str
+    universe: str
+    universe_label: str | None = None
+    universe_size: int
+    parameters: EffectiveParameters
+    filters_applied: CompositeFilters = CompositeFilters()
+    pagination: Pagination
+    results: list[RankedStockScore]
+    # Summary of the WHOLE scan (before filters / pagination).
+    summary: ScanSummary
+    notes: list[str] = []
+    data_updated_at: str | None = None

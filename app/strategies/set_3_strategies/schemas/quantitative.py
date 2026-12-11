@@ -365,3 +365,263 @@ class FedModelResult(StrategyEnvelope):
     calculated_values: FedModelCalculatedValues | None = None
     historical_series: FedModelHistoricalSeries | None = None
     chart_data: FedModelChartData | None = None
+
+
+# ===========================================================================
+# Compound Growth Calculator (a financial PROJECTION utility, not a trading
+# strategy and not tied to any symbol)
+#   GET /api/etfs/quantitative_set3/compound_growth
+# ===========================================================================
+
+COMPOUND_GROWTH_ID = "compound_growth_calculator"
+
+CompoundingFrequency = Literal["annual", "semi_annual", "quarterly", "monthly", "daily"]
+ContributionFrequency = Literal["annual", "semi_annual", "quarterly", "monthly"]
+ContributionTiming = Literal["end", "start"]
+TargetStatus = Literal["no_target", "already_reached", "reached", "reached_after_duration", "not_reachable"]
+
+COMPOUNDING_PER_YEAR = {"annual": 1, "semi_annual": 2, "quarterly": 4, "monthly": 12, "daily": 365}
+CONTRIBUTIONS_PER_YEAR = {"annual": 1, "semi_annual": 2, "quarterly": 4, "monthly": 12}
+MAX_PROJECTION_YEARS = 100
+MAX_COMPARE_SCENARIOS = 5
+
+
+class CompoundGrowthParams(CamelModel):
+    """Validated inputs (built from query parameters by the router). Percent units: 7 = 7 %."""
+
+    initial_investment: float = Field(0.0, ge=0, le=1e12)
+    # Optional goal; ``None`` = no target.
+    target_amount: float | None = Field(None, gt=0, le=1e13)
+    annual_return: float = Field(7.0, gt=-100, le=100, description="Expected annual return, nominal, in percent")
+    # Total contributed per year, split evenly over the contribution frequency.
+    annual_contribution: float = Field(0.0, ge=0, le=1e11)
+    years: int = Field(10, ge=1, le=MAX_PROJECTION_YEARS)
+    contribution_frequency: ContributionFrequency = "annual"
+    compounding_frequency: CompoundingFrequency = "annual"
+    contribution_timing: ContributionTiming = "end"
+    # Extra annual returns (percent) to compare against ``annual_return``.
+    compare_returns: list[float] = Field(default_factory=list, max_length=MAX_COMPARE_SCENARIOS)
+
+    @model_validator(mode="after")
+    def _check(self) -> "CompoundGrowthParams":
+        for r in self.compare_returns:
+            if not (-100 < r <= 100):
+                raise ValueError("compare_returns values must be greater than -100 and at most 100")
+        return self
+
+
+class YearlyBalance(CamelModel):
+    year: int
+    start_balance: float
+    contributions: float  # contributed during this year
+    growth: float  # investment growth during this year
+    end_balance: float
+    cumulative_contributions: float  # initial investment + all contributions so far
+    cumulative_growth: float
+    growth_share_pct: float | None = None  # growth as % of the end balance
+
+
+class CompoundGrowthSummary(CamelModel):
+    initial_investment: float
+    additional_contributions: float
+    total_contributions: float  # initial + additional
+    final_value: float
+    total_growth: float
+    growth_share_pct: float | None = None  # growth as % of the final value
+    growth_to_contribution_ratio: float | None = None  # growth / total contributions
+    effective_annual_return_pct: float
+
+
+class TargetAnalysis(CamelModel):
+    target_amount: float | None = None
+    status: TargetStatus
+    # Time to the first period boundary at which the balance reaches the target
+    # (null when it is not reachable within ``maxProjectionYears``).
+    years_required: float | None = None
+    reached_within_duration: bool | None = None
+    balance_at_end_of_duration: float
+    shortfall_at_end_of_duration: float | None = None
+    message: str
+
+
+class ScenarioResult(CamelModel):
+    annual_return_pct: float
+    final_value: float
+    total_contributions: float
+    total_growth: float
+    years_required_for_target: float | None = None
+    target_status: TargetStatus
+
+
+class CompoundGrowthResult(CamelModel):
+    # Same identity fields as every Set 3 quantitative strategy. ``symbol`` is None: the
+    # calculation does not depend on any ETF (the symbol in the URL is only the route key).
+    strategy_id: str = COMPOUND_GROWTH_ID
+    strategy_name: str = "Compound Growth Calculator"
+    symbol: str | None = None
+    calculation_status: Literal["ok"] = "ok"
+    calculator_id: str = COMPOUND_GROWTH_ID
+    name: str = "Compound Growth Calculator"
+    category: Literal["quantitative"] = "quantitative"
+    subcategory: str = "Financial Projection"
+    calculation_version: str
+    parameters: CompoundGrowthParams
+    summary: CompoundGrowthSummary
+    target: TargetAnalysis
+    yearly_balances: list[YearlyBalance]
+    scenarios: list[ScenarioResult] = []
+    max_projection_years: int = MAX_PROJECTION_YEARS
+    assumptions: list[str] = []
+    warnings: list[str] = []
+    disclaimer: str = (
+        "Hypothetical projection from the inputs supplied; investment returns are not guaranteed "
+        "and real returns vary from year to year. Not investment advice."
+    )
+
+
+# ===========================================================================
+# Short Iron Condor (Quantitative -> Options Strategies, internal subtype
+# ``options_based``; NOT a new frontend category)
+#   GET /api/etfs/{symbol}/strategies/quantitative_set3?strategies=short_iron_condor&ic_*
+# ===========================================================================
+
+SHORT_IRON_CONDOR_ID = "short_iron_condor"
+
+IronCondorPricing = Literal["natural", "mid"]
+IronCondorDataBasis = Literal["theoretical_user_inputs", "market_quotes", "mixed"]
+IronCondorLegName = Literal["long_put", "short_put", "short_call", "long_call"]
+
+
+class ShortIronCondorParams(CamelModel):
+    """Validated ``ic_*`` query parameters.
+
+    All four strikes AND all four premiums given -> a purely THEORETICAL calculation
+    (no network). Otherwise the missing strikes are selected, and the missing premiums
+    are read, from the real yfinance option chain; nothing is ever estimated.
+    """
+
+    expiration: str | None = None  # YYYY-MM-DD; default: first listed expiry >= target_dte
+    underlying_price: float | None = Field(None, gt=0, le=1e7)
+    long_put_strike: float | None = Field(None, gt=0, le=1e7)
+    short_put_strike: float | None = Field(None, gt=0, le=1e7)
+    short_call_strike: float | None = Field(None, gt=0, le=1e7)
+    long_call_strike: float | None = Field(None, gt=0, le=1e7)
+    long_put_premium: float | None = Field(None, ge=0, le=1e7)
+    short_put_premium: float | None = Field(None, ge=0, le=1e7)
+    short_call_premium: float | None = Field(None, ge=0, le=1e7)
+    long_call_premium: float | None = Field(None, ge=0, le=1e7)
+    contracts: int = Field(1, ge=1, le=100_000)
+    multiplier: int = Field(100, ge=1, le=10_000)
+    pricing: IronCondorPricing = "natural"
+    target_dte: int = Field(30, ge=1, le=730)
+    short_distance_pct: float = Field(5.0, gt=0, le=50)
+    wing_width: float | None = Field(None, gt=0, le=1e6)
+    payoff_points: int = Field(41, ge=5, le=401)
+
+    @model_validator(mode="after")
+    def _check(self) -> "ShortIronCondorParams":
+        if self.expiration is not None:
+            import datetime as _dt
+
+            try:
+                _dt.date.fromisoformat(self.expiration)
+            except ValueError as exc:
+                raise ValueError("expiration must be an ISO date (YYYY-MM-DD)") from exc
+        strikes = (
+            self.long_put_strike, self.short_put_strike,
+            self.short_call_strike, self.long_call_strike,
+        )
+        given = [s for s in strikes if s is not None]
+        if given and len(given) != 4:
+            raise ValueError(
+                "supply either all four strikes (long_put_strike, short_put_strike, "
+                "short_call_strike, long_call_strike) or none of them"
+            )
+        if len(given) == 4:
+            lp, sp, sc, lc = strikes
+            if not (lp < sp < sc < lc):  # type: ignore[operator]
+                raise ValueError(
+                    "invalid strike ordering: require long_put_strike < short_put_strike "
+                    "< short_call_strike < long_call_strike"
+                )
+        return self
+
+
+class IronCondorLeg(CamelModel):
+    leg: IronCondorLegName
+    action: Literal["buy", "sell"]
+    option_type: Literal["put", "call"]
+    strike: float
+    premium: float | None = None  # per share; None = no usable quote
+    premium_source: str  # user_supplied | market_bid | market_ask | market_mid | market_last
+    bid: float | None = None
+    ask: float | None = None
+    last_price: float | None = None
+    volume: int | None = None
+    open_interest: int | None = None
+    implied_volatility_pct: float | None = None
+    quote_note: str | None = None
+
+
+class IronCondorCalculatedValues(CamelModel):
+    net_credit_per_share: float
+    net_credit: float  # x multiplier x contracts
+    is_net_credit: bool
+    max_profit: float
+    max_loss: float
+    lower_breakeven: float
+    upper_breakeven: float
+    breakeven_range_width: float
+    put_wing_width: float
+    call_wing_width: float
+    risk_reward_ratio: float | None = None  # max loss per 1 of max profit
+    reward_risk_ratio: float | None = None  # max profit per 1 of max loss
+    return_on_max_risk_pct: float | None = None
+    max_profit_range: list[float]  # [short put strike, short call strike]
+    lower_breakeven_distance_pct: float | None = None  # vs underlying
+    upper_breakeven_distance_pct: float | None = None
+    profit_loss_at_current_price: float | None = None
+    contracts: int
+    multiplier: int
+    capital_at_risk: float
+
+
+class IronCondorPayoffPoint(CamelModel):
+    underlying_price: float
+    profit_loss: float
+    profit_loss_per_share: float
+    return_on_max_risk_pct: float | None = None
+
+
+class IronCondorScenario(CamelModel):
+    label: str
+    underlying_price: float
+    profit_loss: float
+
+
+class IronCondorContract(CamelModel):
+    expiration: str | None = None
+    days_to_expiration: int | None = None
+    underlying_price: float | None = None
+    underlying_price_source: str | None = None
+    underlying_price_as_of: str | None = None
+    contracts: int
+    multiplier: int
+
+
+class IronCondorDataQuality(CamelModel):
+    data_basis: IronCondorDataBasis
+    pricing_convention: str
+    market_data_source: str | None = None
+    retrieved_at: str | None = None
+    theoretical_note: str
+
+
+class ShortIronCondorResult(StrategyEnvelope):
+    parameters: ShortIronCondorParams
+    contract: IronCondorContract | None = None
+    legs: list[IronCondorLeg] = []
+    calculated_values: IronCondorCalculatedValues | None = None
+    payoff_curve: list[IronCondorPayoffPoint] = []
+    scenarios: list[IronCondorScenario] = []
+    data_quality: IronCondorDataQuality | None = None
