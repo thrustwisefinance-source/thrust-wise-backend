@@ -200,6 +200,24 @@ def _fetch_history_range_sync(
     return df
 
 
+def fetch_intraday_history_blocking(
+    symbol: str, interval: str, period: str
+) -> pd.DataFrame | None:
+    """Intraday OHLCV bars (regular trading hours only, unadjusted) - BLOCKING.
+
+    For callers that already run in a worker thread (the Set 3 strategy
+    computations are executed through ``asyncio.to_thread``). Raises on provider
+    errors; returns None when Yahoo returns no bars. Yahoo only serves limited
+    look-backs: 1m ~7 days, 5m/15m/30m ~60 days.
+    """
+    df = yf.Ticker(symbol).history(
+        period=period, interval=interval, auto_adjust=False, prepost=False
+    )
+    if df is None or df.empty:
+        return None
+    return df
+
+
 # ---------------------------------------------------------------------------
 # Public async API
 # ---------------------------------------------------------------------------

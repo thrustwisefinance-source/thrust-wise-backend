@@ -327,7 +327,7 @@ def test_endpoint_defaults_to_60_200_and_matches_the_schema(client):
     for field in ("shortMa", "longMa", "previousShortMa", "previousLongMa", "close", "trend",
                   "priceVsShortMaPct", "priceVsLongMaPct", "pricePosition", "crossoverOnLatestBar"):
         assert field in d["current"], field
-    assert [s["key"] for s in r.json()["data"]["registeredStrategies"]] == ["rsi_macd_strategy", MA_CROSS_ID]
+    assert [s["key"] for s in r.json()["data"]["registeredStrategies"]] == ["rsi_macd_strategy", MA_CROSS_ID, "market_profile"]
 
 
 def test_endpoint_accepts_configurable_periods(client):

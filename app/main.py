@@ -21,6 +21,7 @@ from app.middleware import RequestIDMiddleware
 from app.routers import admin, canslim, compare, dashboard, etfs, health, scanners, strategy
 from app.routers import strategy_set3  # Set 3 (isolated strategy architecture)
 from app.routers import scanners_set3, strategies_set3  # Set 3 additive: article strategies + stock scanner
+from app.routers import stocks_predictive  # Stock Analytics -> Predictive Analytics
 from app.scanners import ingestion as scanner_ingestion
 from app.services import cache, ingestion
 
@@ -161,6 +162,7 @@ app.include_router(strategy.portfolio_router, prefix="/api")
 app.include_router(strategies_set3.router, prefix="/api")
 app.include_router(scanners_set3.router, prefix="/api")
 app.include_router(strategy_set3.router, prefix="/api")  # Set 3 endpoints
+app.include_router(stocks_predictive.router, prefix="/api")
 app.include_router(canslim.router, prefix="/api")
 app.include_router(scanners.router, prefix="/api")
 app.include_router(dashboard.router, prefix="/api")
@@ -219,6 +221,7 @@ async def api_root():
             "/api/scanners/quantitative_set3",
             "/api/scanners/canslim",
             "/api/scanners/canslim/{symbol}",
+            "/api/stocks/{symbol}/predictive/linear-regression",
             "/api/dashboard",
             "/api/dashboard/market",
             "/health/live",

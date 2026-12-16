@@ -481,6 +481,129 @@ class MaCrossResult(Set3AnalysisBase):
 
 
 # ---------------------------------------------------------------------------
+# Market Profile (Technical)
+#   Intraday, session-based: POC / Value Area / Initial Balance / volume-at-price /
+#   TPO. Needs intraday bars from yfinance; when they are unavailable the result
+#   carries dataAvailability.status == "unavailable" and no levels.
+# ---------------------------------------------------------------------------
+
+MARKET_PROFILE_ID = "market_profile"
+
+
+class MarketProfileParams(CamelModel):
+    """Validated parameters (built from ``mp_*`` query params by the router)."""
+
+    interval: Literal["1m", "5m", "15m", "30m"] = "5m"
+    # Session (trading day) to profile; default = latest session in the data.
+    session_date: datetime.date | None = None
+    # Price bucket size; default = automatic (about 60 buckets across the session range).
+    tick_size: float | None = Field(None, gt=0, le=1000)
+    value_area_pct: float = Field(70.0, ge=50.0, le=95.0)
+    # Compact POC/VAH/VAL/IB summaries of the other recent sessions.
+    recent_sessions: int = Field(3, ge=0, le=10)
+
+
+class MarketProfileParameters(CamelModel):
+    interval: str
+    session_date: str | None = None
+    tick_size: float | None = None
+    tick_size_mode: str
+    value_area_pct: float
+    recent_sessions: int
+    tpo_period_minutes: int
+    initial_balance_minutes: int
+    volume_distribution: str
+
+
+class MarketProfileAvailability(CamelModel):
+    # available = volume and TPO profile; partial = TPO only (no volume reported) or
+    # an incomplete / thin session; unavailable = nothing could be computed.
+    status: Literal["available", "partial", "unavailable"]
+    reason: str | None = None
+    source: str
+    interval: str
+    timezone: str | None = None
+    bars_used: int = 0
+    expected_bars: int | None = None
+    session_date: str | None = None
+    session_start: str | None = None
+    session_end: str | None = None
+    session_complete: bool | None = None
+    sessions_available: list[str] = []
+
+
+class MarketProfileInitialBalance(CamelModel):
+    start: str
+    end: str
+    high: float
+    low: float
+    range: float
+    complete: bool
+    # session extension beyond the IB (>= 0), and where the last close sits.
+    extension_above: float
+    extension_below: float
+    last_close_vs_ib: Literal["above", "inside", "below"]
+
+
+class MarketProfileLevels(CamelModel):
+    poc: float
+    vah: float
+    val: float
+    poc_basis: Literal["volume", "tpo"]
+    value_area_target_pct: float
+    value_area_actual_pct: float
+    session_open: float
+    session_high: float
+    session_low: float
+    session_close: float
+    total_volume: float
+    tick_size: float
+    price_bins: int
+    initial_balance: MarketProfileInitialBalance | None = None
+
+
+class MarketProfileVolumeLevel(CamelModel):
+    price: float
+    volume: float
+    volume_pct: float
+    in_value_area: bool
+    is_poc: bool
+
+
+class MarketProfileTpoLevel(CamelModel):
+    price: float
+    tpo_count: int
+    letters: str
+    in_value_area: bool
+    is_poc: bool
+    in_initial_balance: bool
+
+
+class MarketProfileSessionSummary(CamelModel):
+    session_date: str
+    poc: float | None = None
+    vah: float | None = None
+    val: float | None = None
+    session_high: float | None = None
+    session_low: float | None = None
+    ib_high: float | None = None
+    ib_low: float | None = None
+    total_volume: float | None = None
+    complete: bool | None = None
+
+
+class MarketProfileResult(Set3AnalysisBase):
+    category: Literal["technical"] = "technical"
+    calculation_status: Literal["ok", "partial", "unavailable"] = "ok"
+    parameters: MarketProfileParameters
+    data_availability: MarketProfileAvailability
+    levels: MarketProfileLevels | None = None
+    volume_profile: list[MarketProfileVolumeLevel] = []
+    tpo_profile: list[MarketProfileTpoLevel] = []
+    recent_sessions: list[MarketProfileSessionSummary] = []
+
+
+# ---------------------------------------------------------------------------
 # Bayesian Return & Risk Model (Quantitative)
 # ---------------------------------------------------------------------------
 
@@ -818,6 +941,7 @@ class ControlChartResult(Set3AnalysisBase):
 class TechnicalSet3Strategies(CamelModel):
     rsi_macd_strategy: RsiMacdResult | None = None
     moving_average_cross: MaCrossResult | None = None
+    market_profile: MarketProfileResult | None = None
 
 
 class QuantitativeSet3Strategies(CamelModel):

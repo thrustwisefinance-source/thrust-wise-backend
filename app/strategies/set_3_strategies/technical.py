@@ -16,11 +16,18 @@ No router change is needed.
 from __future__ import annotations
 
 import datetime
+import logging
 
 import numpy as np
 import pandas as pd
 
-from app.schemas.strategy_set3 import MA_CROSS_ID, MaCrossParams, RsiMacdParams
+from app.schemas.strategy_set3 import (
+    MA_CROSS_ID,
+    MARKET_PROFILE_ID,
+    MaCrossParams,
+    MarketProfileParams,
+    RsiMacdParams,
+)
 from app.strategies.set_3_strategies.common import (
     Set3Context,
     Set3Strategy,
@@ -28,6 +35,8 @@ from app.strategies.set_3_strategies.common import (
     rnd,
     to_jsonable,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Strategy 1: RSI-MACD Strategy
@@ -652,6 +661,414 @@ def compute_moving_average_cross(ctx: Set3Context) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Strategy 3: Market Profile
+# ---------------------------------------------------------------------------
+# Session-based auction analysis built from INTRADAY bars:
+#
+#   POC   Point of Control   - price level with the most volume (TPO count when
+#                              the provider reports no volume)
+#   VA    Value Area         - contiguous levels around the POC holding ~70 % of
+#                              the session's volume; VAH / VAL are its edges
+#   IB    Initial Balance    - high / low of the first 60 minutes of the session
+#   TPO   Time Price Opp.    - how many 30-minute periods traded at each level
+#
+# DATA: the project's price table holds DAILY bars only, which cannot produce a
+# real profile, so intraday bars are requested from yfinance (existing provider).
+# Yahoo serves ~7 days of 1m and ~60 days of 5m/15m/30m bars. When they cannot
+# be obtained the strategy returns ``dataAvailability.status = "unavailable"``
+# and NO levels - nothing is estimated from daily candles.
+#
+# APPROXIMATION: bar data is not tick data. Each bar's volume is spread evenly
+# over the price buckets between its low and high, so volume-at-price is an
+# estimate whose precision improves with smaller intervals / tick sizes.
+# ---------------------------------------------------------------------------
+
+MARKET_PROFILE_NAME = "Market Profile"
+MARKET_PROFILE_VERSION = "1.0.0"
+MARKET_PROFILE_SOURCE = "Yahoo Finance via yfinance (intraday OHLCV, regular trading hours)"
+MP_TPO_PERIOD_MIN = 30
+MP_IB_MINUTES = 60
+MP_REGULAR_SESSION_MIN = 390
+MP_TARGET_BINS = 60
+MP_MAX_BINS = 400
+MP_NICE_TICKS = (0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0)
+MP_INTERVAL_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30}
+MP_FETCH_PERIOD = {"1m": "7d", "5m": "1mo", "15m": "1mo", "30m": "1mo"}
+MP_SESSION_CLOSE_ET = datetime.time(16, 0)
+MP_MAX_LATE_OPEN_MIN = 15
+MP_THIN_SESSION_SHARE = 0.6
+_TPO_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _fetch_intraday(symbol: str, interval: str) -> pd.DataFrame | None:
+    """Blocking intraday fetch (runs inside the router's worker thread). None when the
+    provider fails or returns nothing; tests replace this function."""
+    from app.scanners import yfinance_client
+
+    try:
+        return yfinance_client.fetch_intraday_history_blocking(
+            symbol, interval, MP_FETCH_PERIOD[interval]
+        )
+    except Exception:  # noqa: BLE001 - provider errors must degrade to "unavailable"
+        logger.warning("Intraday fetch failed for %s (%s)", symbol, interval, exc_info=True)
+        return None
+
+
+def _market_profile_cacheable(_params: MarketProfileParams | None) -> bool:
+    # Intraday data changes minute by minute and a provider outage must not be cached
+    # under the (daily) data-version key.
+    return False
+
+
+def _clean_intraday(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.rename(columns={c: str(c).lower() for c in df.columns}).copy()
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in out.columns:
+            out[col] = np.nan
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = out[out.index.notna()]
+    out = out[out["high"].notna() & out["low"].notna() & (out["low"] > 0) & (out["high"] >= out["low"])]
+    out["close"] = out["close"].fillna((out["high"] + out["low"]) / 2)
+    out["open"] = out["open"].fillna(out["close"])
+    out["volume"] = out["volume"].fillna(0.0).clip(lower=0.0)
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    return out[["open", "high", "low", "close", "volume"]]
+
+
+def _auto_tick(low: float, high: float) -> float:
+    target = max((high - low) / MP_TARGET_BINS, 0.0)
+    for tick in MP_NICE_TICKS:
+        if tick >= target:
+            return tick
+    return MP_NICE_TICKS[-1]
+
+
+def _bin_range(low: float, high: float, base: float, tick: float, n_bins: int) -> tuple[int, int]:
+    eps = 1e-9
+    lo = int(np.floor((low - base) / tick + eps))
+    hi = int(np.floor((high - base) / tick + eps))
+    return max(lo, 0), min(hi, n_bins - 1)
+
+
+def _value_area(weights: np.ndarray, pct: float) -> tuple[int, int, int]:
+    """(poc_idx, val_idx, vah_idx). POC = heaviest bucket (ties -> nearest the middle of the
+    range). The area grows from the POC by adding the heavier of the next two buckets above /
+    below (tie -> above) until it holds ``pct`` % of the total weight."""
+    n = len(weights)
+    mid = (n - 1) / 2.0
+    top = np.flatnonzero(weights == weights.max())
+    poc = int(top[np.argmin(np.abs(top - mid))])
+    target = weights.sum() * pct / 100.0
+    lo = hi = poc
+    acc = float(weights[poc])
+    while acc < target and (lo > 0 or hi < n - 1):
+        up_idx = [i for i in (hi + 1, hi + 2) if i < n]
+        dn_idx = [i for i in (lo - 1, lo - 2) if i >= 0]
+        up, dn = float(weights[up_idx].sum()), float(weights[dn_idx].sum())
+        if up_idx and (not dn_idx or up >= dn):
+            hi, acc = up_idx[-1], acc + up
+        else:
+            lo, acc = dn_idx[-1], acc + dn
+    return poc, lo, hi
+
+
+def _session_open_ts(day: pd.DataFrame) -> pd.Timestamp:
+    return day.index[0]
+
+
+def _profile_one_session(
+    day: pd.DataFrame, interval_min: int, p: MarketProfileParams, tick_override: float | None
+) -> dict:
+    """Pure profile of ONE session's bars (index = bar start, tz-aware)."""
+    s_low, s_high = float(day["low"].min()), float(day["high"].max())
+    tick = tick_override or _auto_tick(s_low, s_high)
+    base = np.floor(s_low / tick + 1e-9) * tick
+    n_bins = int(np.floor((s_high - base) / tick + 1e-9)) + 1
+    if n_bins > MP_MAX_BINS:
+        raise Set3StrategyUnavailable(
+            f"tick_size {tick:g} would create {n_bins} price buckets (max {MP_MAX_BINS}); use a larger tick_size."
+        )
+    start = _session_open_ts(day)
+    volume = np.zeros(n_bins)
+    for ts, row in day.iterrows():
+        a, b = _bin_range(row["low"], row["high"], base, tick, n_bins)
+        volume[a : b + 1] += row["volume"] / (b - a + 1)
+
+    # TPO: one "letter" per 30-minute period, marking every bucket the period traded through
+    minutes = ((day.index - start).total_seconds() // 60).astype(int)
+    period_no = minutes // MP_TPO_PERIOD_MIN
+    tpo = np.zeros(n_bins, dtype=int)
+    letters: list[list[str]] = [[] for _ in range(n_bins)]
+    for k in sorted(set(period_no.tolist())):
+        grp = day[period_no == k]
+        a, b = _bin_range(float(grp["low"].min()), float(grp["high"].max()), base, tick, n_bins)
+        tpo[a : b + 1] += 1
+        letter = _TPO_LETTERS[k % len(_TPO_LETTERS)]
+        for i in range(a, b + 1):
+            letters[i].append(letter)
+
+    total_volume = float(volume.sum())
+    basis = "volume" if total_volume > 0 else "tpo"
+    weights = volume if basis == "volume" else tpo.astype(float)
+    poc, val_i, vah_i = _value_area(weights, p.value_area_pct)
+    va_actual = float(weights[val_i : vah_i + 1].sum() / weights.sum() * 100.0)
+
+    ib_end = start + pd.Timedelta(minutes=MP_IB_MINUTES)
+    ib = day[day.index < ib_end]
+    last_bar_end = day.index[-1] + pd.Timedelta(minutes=interval_min)
+    ib_complete = bool(last_bar_end >= ib_end and len(ib) > 0)
+    price = lambda i: round(float(base + i * tick), 6)  # noqa: E731 - bucket lower edge
+    return {
+        "tick": tick, "base": base, "n_bins": n_bins, "volume": volume, "tpo": tpo,
+        "letters": ["".join(x) for x in letters], "basis": basis, "poc": poc, "val": val_i,
+        "vah": vah_i, "va_actual": va_actual, "total_volume": total_volume, "price": price,
+        "ib": ib, "ib_complete": ib_complete, "ib_end": ib_end, "start": start,
+        "end": last_bar_end, "high": s_high, "low": s_low,
+        "open": float(day["open"].iloc[0]), "close": float(day["close"].iloc[-1]),
+    }
+
+
+def _market_profile_unavailable(
+    ctx: Set3Context, p: MarketProfileParams, reason: str, *, sessions: list[str] | None = None,
+    tz: str | None = None,
+) -> dict:
+    return to_jsonable(
+        {
+            "strategy_id": MARKET_PROFILE_ID,
+            "name": MARKET_PROFILE_NAME,
+            "subcategory": "Auction / Volume Profile",
+            "symbol": ctx.symbol,
+            "description": _MP_DESCRIPTION,
+            "calculation_version": MARKET_PROFILE_VERSION,
+            "calculation_status": "unavailable",
+            "parameters": _mp_parameters(p),
+            "data_availability": {
+                "status": "unavailable", "reason": reason, "source": MARKET_PROFILE_SOURCE,
+                "interval": p.interval, "timezone": tz, "bars_used": 0,
+                "sessions_available": sessions or [],
+            },
+            "levels": None,
+            "volume_profile": [],
+            "tpo_profile": [],
+            "recent_sessions": [],
+            "assumptions": _MP_ASSUMPTIONS,
+            "limitations": _MP_LIMITATIONS,
+            "warnings": [reason],
+            "notes": [],
+        }
+    )
+
+
+_MP_DESCRIPTION = (
+    "Describes where one trading session spent its volume and time: the Point of Control (most "
+    "active price), the Value Area (about 70% of volume) with its high and low, the Initial "
+    "Balance (first hour range), a volume-at-price distribution and a TPO (30-minute) profile."
+)
+_MP_ASSUMPTIONS = [
+    "A session is one calendar trading day of regular-hours bars; the profile covers that day only.",
+    "Each bar's volume is spread evenly across the price buckets between its low and high.",
+    "TPO periods are 30 minutes from the first bar of the session (A = first 30 minutes).",
+    "Initial Balance is the high/low of bars starting within the first 60 minutes.",
+    "Price levels are the lower edge of each price bucket.",
+]
+_MP_LIMITATIONS = [
+    "Built from intraday bars, not tick data; volume-at-price is an estimate.",
+    "Yahoo only provides about 7 days of 1-minute and about 60 days of 5/15/30-minute bars.",
+    "Daily bars cannot produce a Market Profile, so none is ever derived from them.",
+    "Descriptive analytics of past trading, not a trading signal or investment advice.",
+]
+
+
+def _mp_parameters(p: MarketProfileParams) -> dict:
+    return {
+        "interval": p.interval,
+        "session_date": p.session_date.isoformat() if p.session_date else None,
+        "tick_size": p.tick_size,
+        "tick_size_mode": "fixed" if p.tick_size else "auto",
+        "value_area_pct": p.value_area_pct,
+        "recent_sessions": p.recent_sessions,
+        "tpo_period_minutes": MP_TPO_PERIOD_MIN,
+        "initial_balance_minutes": MP_IB_MINUTES,
+        "volume_distribution": "uniform across each bar's low-high range",
+    }
+
+
+def build_market_profile(
+    ctx: Set3Context, bars: pd.DataFrame | None, now: datetime.datetime | None = None
+) -> dict:
+    """Pure Market Profile from already-fetched intraday bars (``None`` = provider gave nothing)."""
+    p: MarketProfileParams = ctx.params or MarketProfileParams()
+    if bars is None or len(bars) == 0:
+        return _market_profile_unavailable(
+            ctx, p,
+            f"No intraday ({p.interval}) data is available for {ctx.symbol}: the provider returned "
+            "nothing (outage, unsupported symbol or no recent trading). A Market Profile is not "
+            "estimated from daily bars.",
+        )
+    df = _clean_intraday(bars)
+    if df.empty:
+        return _market_profile_unavailable(ctx, p, "The intraday data returned by the provider contained no valid bars.")
+    tz = str(df.index.tz) if getattr(df.index, "tz", None) is not None else None
+    interval_min = MP_INTERVAL_MINUTES[p.interval]
+    sessions = sorted({ts.date() for ts in df.index})
+    session_strs = [d.isoformat() for d in sessions]
+
+    target = p.session_date or sessions[-1]
+    if target not in sessions:
+        return _market_profile_unavailable(
+            ctx, p,
+            f"No {p.interval} bars exist for session {target.isoformat()}; sessions available from the "
+            f"provider: {session_strs[0]} to {session_strs[-1]}.",
+            sessions=session_strs, tz=tz,
+        )
+    day = df[[ts.date() == target for ts in df.index]]
+    try:
+        prof = _profile_one_session(day, interval_min, p, p.tick_size)
+    except Set3StrategyUnavailable as exc:
+        return _market_profile_unavailable(ctx, p, str(exc), sessions=session_strs, tz=tz)
+
+    now_et = now or _now_et()
+    complete = bool(target < now_et.date() or (target == now_et.date() and now_et.time() >= MP_SESSION_CLOSE_ET))
+    expected = max(MP_REGULAR_SESSION_MIN // interval_min, 1)
+    warnings: list[str] = []
+    status = "available"
+    reason = None
+    if not complete:
+        warnings.append("The session is still in progress; levels will change as new bars arrive.")
+        status = "partial"
+    if prof["basis"] == "tpo":
+        warnings.append("The provider reported no volume for this session; POC and Value Area are based on TPO counts.")
+        status = "partial"
+        reason = "No volume reported; TPO-based profile only."
+    if complete and len(day) < expected * MP_THIN_SESSION_SHARE:
+        warnings.append(
+            f"Only {len(day)} of about {expected} expected {p.interval} bars are present "
+            "(early close or missing data); the profile may be incomplete."
+        )
+        status = "partial" if status == "available" else status
+    open_ts = prof["start"]
+    if open_ts.time() > (datetime.datetime.combine(target, datetime.time(9, 30)) + datetime.timedelta(minutes=MP_MAX_LATE_OPEN_MIN)).time():
+        warnings.append(f"The first bar starts at {open_ts.strftime('%H:%M')}; the opening range may be missing.")
+        status = "partial" if status == "available" else status
+    if not prof["ib_complete"]:
+        warnings.append("The first hour of the session is not fully covered, so the Initial Balance is incomplete.")
+
+    price, poc, val_i, vah_i = prof["price"], prof["poc"], prof["val"], prof["vah"]
+    ib = prof["ib"]
+    ib_block = None
+    if len(ib):
+        ib_hi, ib_lo = float(ib["high"].max()), float(ib["low"].min())
+        last = prof["close"]
+        ib_block = {
+            "start": prof["start"].isoformat(), "end": prof["ib_end"].isoformat(),
+            "high": ib_hi, "low": ib_lo, "range": ib_hi - ib_lo, "complete": prof["ib_complete"],
+            "extension_above": max(prof["high"] - ib_hi, 0.0), "extension_below": max(ib_lo - prof["low"], 0.0),
+            "last_close_vs_ib": "above" if last > ib_hi else "below" if last < ib_lo else "inside",
+        }
+    ib_lo_i = ib_hi_i = None
+    if ib_block:
+        ib_lo_i = int(np.floor((ib_block["low"] - prof["base"]) / prof["tick"] + 1e-9))
+        ib_hi_i = int(np.floor((ib_block["high"] - prof["base"]) / prof["tick"] + 1e-9))
+    total_vol = prof["total_volume"]
+    n_bins = prof["n_bins"]
+    volume_profile = [
+        {
+            "price": price(i), "volume": float(prof["volume"][i]),
+            "volume_pct": float(prof["volume"][i] / total_vol * 100.0) if total_vol > 0 else 0.0,
+            "in_value_area": val_i <= i <= vah_i, "is_poc": i == poc,
+        }
+        for i in range(n_bins - 1, -1, -1)  # highest price first (chart friendly)
+    ] if total_vol > 0 else []
+    tpo_profile = [
+        {
+            "price": price(i), "tpo_count": int(prof["tpo"][i]), "letters": prof["letters"][i],
+            "in_value_area": val_i <= i <= vah_i, "is_poc": i == poc,
+            "in_initial_balance": bool(ib_lo_i is not None and ib_lo_i <= i <= ib_hi_i),
+        }
+        for i in range(n_bins - 1, -1, -1)
+    ]
+
+    # compact summaries of the other recent sessions (own automatic tick size per session)
+    recent: list[dict] = []
+    others = [d for d in sessions if d != target][-p.recent_sessions:] if p.recent_sessions else []
+    for d in reversed(others):
+        sub = df[[ts.date() == d for ts in df.index]]
+        try:
+            sp = _profile_one_session(sub, interval_min, p, p.tick_size)
+        except Set3StrategyUnavailable:
+            recent.append({"session_date": d.isoformat()})
+            continue
+        sib = sp["ib"]
+        recent.append(
+            {
+                "session_date": d.isoformat(), "poc": sp["price"](sp["poc"]), "vah": sp["price"](sp["vah"]),
+                "val": sp["price"](sp["val"]), "session_high": sp["high"], "session_low": sp["low"],
+                "ib_high": float(sib["high"].max()) if len(sib) else None,
+                "ib_low": float(sib["low"].min()) if len(sib) else None,
+                "total_volume": sp["total_volume"], "complete": d < now_et.date(),
+            }
+        )
+
+    levels = {
+        "poc": price(poc), "vah": price(vah_i), "val": price(val_i), "poc_basis": prof["basis"],
+        "value_area_target_pct": p.value_area_pct, "value_area_actual_pct": prof["va_actual"],
+        "session_open": prof["open"], "session_high": prof["high"], "session_low": prof["low"],
+        "session_close": prof["close"], "total_volume": total_vol, "tick_size": prof["tick"],
+        "price_bins": n_bins, "initial_balance": ib_block,
+    }
+    close = prof["close"]
+    where = "inside" if price(val_i) <= close <= price(vah_i) + prof["tick"] else "above" if close > price(vah_i) else "below"
+    summary = (
+        f"Session {target.isoformat()}: POC {price(poc):.2f}, Value Area {price(val_i):.2f} - {price(vah_i):.2f} "
+        f"({prof['va_actual']:.0f}% of {prof['basis']}); the last price {close:.2f} is {where} the Value Area."
+    )
+    return to_jsonable(
+        {
+            "strategy_id": MARKET_PROFILE_ID,
+            "name": MARKET_PROFILE_NAME,
+            "subcategory": "Auction / Volume Profile",
+            "symbol": ctx.symbol,
+            "description": _MP_DESCRIPTION,
+            "calculation_version": MARKET_PROFILE_VERSION,
+            "calculation_status": "ok" if status == "available" else "partial",
+            "parameters": _mp_parameters(p),
+            "data_availability": {
+                "status": status, "reason": reason, "source": MARKET_PROFILE_SOURCE,
+                "interval": p.interval, "timezone": tz, "bars_used": int(len(day)), "expected_bars": expected,
+                "session_date": target.isoformat(), "session_start": prof["start"].isoformat(),
+                "session_end": prof["end"].isoformat(), "session_complete": complete,
+                "sessions_available": session_strs,
+            },
+            "levels": levels,
+            "volume_profile": volume_profile,
+            "tpo_profile": tpo_profile,
+            "recent_sessions": recent,
+            "interpretation": {
+                "summary": summary,
+                "points": [
+                    "Prices inside the Value Area are where most of the session's activity occurred; "
+                    "the POC is the single most accepted price.",
+                    "The Initial Balance is the first hour's range; trading beyond it is an extension.",
+                ],
+                "classification": f"price_{where}_value_area",
+            },
+            "assumptions": _MP_ASSUMPTIONS,
+            "limitations": _MP_LIMITATIONS,
+            "warnings": warnings,
+            "notes": [
+                "volume_profile and tpo_profile are ordered from the highest to the lowest price.",
+                "VAH / VAL are the highest / lowest price buckets inside the Value Area.",
+            ],
+        }
+    )
+
+
+def compute_market_profile(ctx: Set3Context) -> dict:
+    p: MarketProfileParams = ctx.params or MarketProfileParams()
+    return build_market_profile(ctx, _fetch_intraday(ctx.symbol, p.interval))
+
+
+# ---------------------------------------------------------------------------
 # Registry - add new technical strategies here
 # ---------------------------------------------------------------------------
 
@@ -668,5 +1085,12 @@ TECHNICAL_STRATEGIES: dict[str, Set3Strategy] = {
         category="technical",
         compute=compute_moving_average_cross,
         cacheable=_ma_cross_cacheable,
+    ),
+    MARKET_PROFILE_ID: Set3Strategy(
+        key=MARKET_PROFILE_ID,
+        title=MARKET_PROFILE_NAME,
+        category="technical",
+        compute=compute_market_profile,
+        cacheable=_market_profile_cacheable,
     ),
 }

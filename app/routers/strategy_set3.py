@@ -1,7 +1,7 @@
 """
 Set 3 strategy endpoints (independent of routers/strategy.py).
 
-    GET /api/etfs/{symbol}/strategies/technical_set3   (rsi_macd_strategy, moving_average_cross)
+    GET /api/etfs/{symbol}/strategies/technical_set3   (rsi_macd_strategy, moving_average_cross, market_profile)
     GET /api/etfs/{symbol}/strategies/quantitative_set3
     GET /api/etfs/{symbol}/strategies/regime_set3
     GET /api/etfs/{symbol}/strategies/calendar_set3
@@ -41,10 +41,12 @@ from app.routers.deps import load_prices, resolve_meta
 from app.schemas.common import ApiResponse
 from app.schemas.strategy_set3 import (
     MA_CROSS_ID,
+    MARKET_PROFILE_ID,
     BayesianParams,
     CalendarSet3Response,
     ControlChartParams,
     MaCrossParams,
+    MarketProfileParams,
     PortfolioSet3Response,
     QuantitativeSet3Response,
     RandomizedSimulationParams,
@@ -328,6 +330,25 @@ def ma_cross_params(
         raise _params_error(exc) from exc
 
 
+def market_profile_params(
+    mp_interval: Literal["1m", "5m", "15m", "30m"] = Query("5m", description="Market Profile: intraday bar size (1m ~7 days of history, others ~60 days)"),
+    mp_session_date: datetime.date | None = Query(None, description="Market Profile: session (trading day) to profile; default latest available"),
+    mp_tick_size: float | None = Query(None, gt=0, le=1000, description="Market Profile: price bucket size; default automatic (~60 buckets)"),
+    mp_value_area_pct: float = Query(70.0, ge=50, le=95, description="Market Profile: share of volume inside the Value Area (%)"),
+    mp_recent_sessions: int = Query(3, ge=0, le=10, description="Market Profile: other recent sessions summarised (POC/VAH/VAL/IB)"),
+) -> MarketProfileParams:
+    try:
+        return MarketProfileParams(
+            interval=mp_interval,
+            session_date=mp_session_date,
+            tick_size=mp_tick_size,
+            value_area_pct=mp_value_area_pct,
+            recent_sessions=mp_recent_sessions,
+        )
+    except ValidationError as exc:
+        raise _params_error(exc) from exc
+
+
 def bayesian_params(
     bayes_horizon_days: int = Query(1, ge=1, le=20, description="Outcome horizon: return from the setup day's close to the close N trading days later"),
     bayes_setup_direction: Literal["up", "down", "any"] = Query("up", description="Opening-gap direction that defines the setup"),
@@ -408,17 +429,19 @@ async def get_technical_set3(
     strategies: StrategiesQuery = None,
     rsi_macd: RsiMacdParams = Depends(rsi_macd_params),
     ma_cross: MaCrossParams = Depends(ma_cross_params),
+    market_profile: MarketProfileParams = Depends(market_profile_params),
     db: AsyncSession = Depends(get_db),
 ):
     """Set 3 technical strategies (indicators, price action, trend). The RSI / MACD
     parameters apply to ``rsi_macd_strategy``; ``short_period`` / ``long_period`` / ``ma_*``
-    apply to ``moving_average_cross`` (select it with ``?strategies=moving_average_cross``)."""
+    apply to ``moving_average_cross`` (select it with ``?strategies=moving_average_cross``);
+    ``mp_*`` apply to ``market_profile`` (intraday, ``?strategies=market_profile``)."""
     return await _run_category(
         "technical",
         symbol,
         db,
         strategies,
-        {"rsi_macd_strategy": rsi_macd, MA_CROSS_ID: ma_cross},
+        {"rsi_macd_strategy": rsi_macd, MA_CROSS_ID: ma_cross, MARKET_PROFILE_ID: market_profile},
     )
 
 

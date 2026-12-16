@@ -284,7 +284,7 @@ def test_other_four_set3_categories_are_still_served_by_the_registry_router(env)
     for cat in ("technical", "regime", "calendar", "portfolio"):
         r = env.get(f"/api/etfs/VOO/strategies/{cat}_set3")
         assert r.status_code == 200 and r.json()["data"]["category"] == cat
-        expected = [RSI_MACD_ID, "moving_average_cross"] if cat == "technical" else []
+        expected = [RSI_MACD_ID, "moving_average_cross", "market_profile"] if cat == "technical" else []
         assert [s["key"] for s in r.json()["data"]["registeredStrategies"]] == expected
 
 
@@ -719,6 +719,8 @@ def test_only_additive_routes_were_added_to_the_application():
         # Stock Scanner / Quantitative Set 3 (composite scoring + dividend screener): the former
         # POST /api/scanners/quantitative_set3 was migrated to GET on the same path
         ("GET", "/api/scanners/quantitative_set3"),
+        # Stock Analytics -> Predictive Analytics (Linear Regression)
+        ("GET", "/api/stocks/{symbol}/predictive/linear-regression"),
     }
     assert not {r for r in current if r[0] == "POST"} - {r for r in ORIGINAL_ROUTES if r[0] == "POST"}
 
@@ -828,7 +830,7 @@ def setup_world(n=2500, seed=11, effect=None, setup_prob=0.06):
 
 
 def test_new_strategies_are_registered_in_the_existing_set3_category_registries():
-    assert list(CATEGORY_REGISTRIES["technical"]) == [RSI_MACD_ID, "moving_average_cross"]
+    assert list(CATEGORY_REGISTRIES["technical"]) == [RSI_MACD_ID, "moving_average_cross", "market_profile"]
     assert list(CATEGORY_REGISTRIES["quantitative"]) == [RAND_ID, BAYES_ID, SPC_ID]
     assert CATEGORY_REGISTRIES["technical"][RSI_MACD_ID].category == "technical"
     assert CATEGORY_REGISTRIES["quantitative"][BAYES_ID].category == "quantitative"
@@ -1440,7 +1442,7 @@ def test_technical_set3_exposes_the_rsi_macd_strategy_with_configurable_paramete
     assert r.status_code == 200, r.text
     d = r.json()["data"]
     assert d["category"] == "technical" and d["setName"] == "set3"
-    assert [s["key"] for s in d["registeredStrategies"]] == [RSI_MACD_ID, "moving_average_cross"]
+    assert [s["key"] for s in d["registeredStrategies"]] == [RSI_MACD_ID, "moving_average_cross", "market_profile"]
     s = d["strategies"]["rsiMacdStrategy"]
     for field in ("strategyId", "name", "category", "description", "parameters", "rules", "current",
                   "summary", "signals", "historicalOutcomes", "chartData", "interpretation",
