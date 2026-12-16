@@ -721,6 +721,7 @@ def test_only_additive_routes_were_added_to_the_application():
         ("GET", "/api/scanners/quantitative_set3"),
         # Stock Analytics -> Predictive Analytics (Linear Regression)
         ("GET", "/api/stocks/{symbol}/predictive/linear-regression"),
+        ("GET", "/api/stocks/predictive/linear-regression"),  # all stocks of a universe
     }
     assert not {r for r in current if r[0] == "POST"} - {r for r in ORIGINAL_ROUTES if r[0] == "POST"}
 

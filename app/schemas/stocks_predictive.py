@@ -105,3 +105,45 @@ class LinearRegressionData(CamelModel):
     warnings: list[str] = []
     notes: list[str] = []
     disclaimer: str = LINEAR_REGRESSION_DISCLAIMER
+
+
+# ---------------------------------------------------------------------------
+# Universe-wide listing: GET /api/stocks/predictive/linear-regression
+# One compact row per stock (no chart arrays - use the per-symbol endpoint for those).
+# ---------------------------------------------------------------------------
+
+
+class LinearRegressionListItem(CamelModel):
+    symbol: str
+    company_name: str | None = None
+    sector: str | None = None
+    industry: str | None = None
+    last_close: float
+    last_close_date: str
+    forecast: list[ForecastPoint]
+    forecast_end_close: float
+    expected_change_pct: float  # forecast end vs last close (model output, not a recommendation)
+    metrics: RegressionMetrics
+    baseline_rmse: float | None = None
+    baseline_mae: float | None = None
+    model_beats_baseline_rmse: bool | None = None
+    rmse_improvement_pct: float | None = None
+    train_observations: int
+    test_observations: int
+    warnings: list[str] = []
+
+
+class LinearRegressionListResponse(CamelModel):
+    universe: str
+    universe_label: str | None = None
+    universe_size: int
+    forecast_horizon_days: int
+    test_fraction: float
+    results: list[LinearRegressionListItem]
+    unavailable_symbols: dict[str, str] = {}
+    filters_applied: dict[str, object] = {}
+    model_name: str = "Linear Regression (ordinary least squares)"
+    data_source: str
+    data_updated_at: str
+    notes: list[str] = []
+    disclaimer: str = LINEAR_REGRESSION_DISCLAIMER

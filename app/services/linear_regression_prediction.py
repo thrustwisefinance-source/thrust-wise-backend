@@ -410,3 +410,62 @@ async def get_linear_regression_prediction(
         company_name=name,
         currency=currency,
     )
+
+
+# ---------------------------------------------------------------------------
+# Universe-wide run (all stocks at once, like the CANSLIM scanner)
+# ---------------------------------------------------------------------------
+
+UNIVERSE_DATA_SOURCE = "ThrustWise stored daily OHLCV (ingested from Yahoo Finance via yfinance)"
+
+
+def summarize_prediction(data: LinearRegressionData, meta: dict | None = None):
+    """Compact list row from a full per-symbol result."""
+    from app.schemas.stocks_predictive import LinearRegressionListItem
+
+    meta = meta or {}
+    end_close = data.forecast[-1].predicted_close
+    cmp_ = data.baseline_comparison
+    return LinearRegressionListItem(
+        symbol=data.symbol,
+        company_name=meta.get("name") or data.company_name,
+        sector=meta.get("sector"),
+        industry=meta.get("industry"),
+        last_close=data.last_close,
+        last_close_date=data.last_close_date,
+        forecast=data.forecast,
+        forecast_end_close=end_close,
+        expected_change_pct=round((end_close / data.last_close - 1.0) * 100.0, 2),
+        metrics=data.metrics,
+        baseline_rmse=cmp_.baseline.rmse,
+        baseline_mae=cmp_.baseline.mae,
+        model_beats_baseline_rmse=cmp_.model_beats_baseline_rmse,
+        rmse_improvement_pct=cmp_.rmse_improvement_pct,
+        train_observations=data.split.train.observations,
+        test_observations=data.split.test.observations,
+        warnings=data.warnings,
+    )
+
+
+def run_universe(
+    frames: dict[str, pd.DataFrame],
+    meta_by_symbol: dict[str, dict],
+    *,
+    forecast_days: int,
+    test_fraction: float,
+) -> tuple[list, dict[str, str]]:
+    """Run the model for every symbol; a failing symbol is reported, never fatal."""
+    results, unavailable = [], {}
+    for symbol, frame in frames.items():
+        try:
+            full = run_linear_regression(
+                frame, symbol=symbol, period="stored history", forecast_days=forecast_days,
+                test_fraction=test_fraction, company_name=(meta_by_symbol.get(symbol) or {}).get("name"),
+            )
+            results.append(summarize_prediction(full, meta_by_symbol.get(symbol)))
+        except PredictionError as exc:
+            unavailable[symbol] = str(exc)
+        except Exception:  # noqa: BLE001 - one bad symbol must not break the universe
+            logger.exception("Linear regression failed for %s", symbol)
+            unavailable[symbol] = "Computation failed for this symbol."
+    return results, unavailable

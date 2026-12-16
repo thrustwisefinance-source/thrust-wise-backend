@@ -9,14 +9,26 @@ yfinance wrapper and the global error envelope.
 
 from __future__ import annotations
 
+import asyncio
+import datetime
 import logging
 import re
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query
+import pandas as pd
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import get_db
+from app.scanners import data as scanner_data
+from app.scanners import universe as scanner_universe
 from app.schemas.common import ApiResponse
-from app.schemas.stocks_predictive import LinearRegressionData
+from app.schemas.stocks_predictive import (
+    LinearRegressionData,
+    LinearRegressionListItem,
+    LinearRegressionListResponse,
+)
+from app.services import cache
 from app.services import linear_regression_prediction as lr
 
 logger = logging.getLogger(__name__)
@@ -49,3 +61,111 @@ async def get_linear_regression(
         logger.exception("Linear regression prediction failed for %s", sym)
         raise HTTPException(status_code=502, detail="The prediction could not be computed; please try again later.")
     return ApiResponse(data=data, message="; ".join(data.warnings) or None)
+
+
+# ---------------------------------------------------------------------------
+# All stocks at once (same idea as GET /api/scanners/canslim): one request returns
+# the prediction summary for every stock of a universe, built from the stored prices.
+# ---------------------------------------------------------------------------
+
+SORT_KEYS = {
+    "symbol": lambda r: r.symbol,
+    "expected_change": lambda r: r.expected_change_pct,
+    "r2": lambda r: (r.metrics.r2 is None, r.metrics.r2 or 0.0),
+    "rmse_improvement": lambda r: (r.rmse_improvement_pct is None, r.rmse_improvement_pct or 0.0),
+}
+
+
+def _frame_from_rows(rows) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(
+        {
+            "open": [r.open for r in rows], "high": [r.high for r in rows],
+            "low": [r.low for r in rows], "close": [r.close for r in rows],
+            "volume": [r.volume for r in rows],
+        },
+        index=pd.DatetimeIndex([pd.Timestamp(r.date) for r in rows]),
+    )
+
+
+async def _run_universe_prediction(db: AsyncSession, universe_key: str, forecast_days: int, test_size: float) -> dict:
+    members = await scanner_universe.get_stock_universe(db, universe_key)
+    if not members:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Universe '{universe_key}' has not been ingested yet. "
+                "Trigger a refresh via POST /api/admin/scanners/refresh."
+            ),
+        )
+    symbols = [m.symbol for m in members]
+    meta = {m.symbol: {"name": m.name, "sector": m.sector, "industry": m.industry} for m in members}
+    rows = await scanner_data.load_prices_for_symbols(db, symbols)
+    frames = {s: _frame_from_rows(r) for s, r in rows.items() if r}
+    missing = {s: "No stored price history yet." for s in symbols if s not in frames}
+    # CPU-bound pandas/sklearn work stays off the event loop
+    results, unavailable = await asyncio.to_thread(
+        lr.run_universe, frames, meta, forecast_days=forecast_days, test_fraction=test_size
+    )
+    return {
+        "universe_size": len(symbols),
+        "results": [r.model_dump(mode="json") for r in results],
+        "unavailable_symbols": {**missing, **unavailable},
+        "data_updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+
+@router.get("/predictive/linear-regression", response_model=ApiResponse[LinearRegressionListResponse])
+async def list_linear_regression(
+    universe: str = Query("sp500", description="Stock universe key, e.g. 'sp500'."),
+    forecast_days: int = Query(5, ge=1, le=30, description="Trading days to forecast"),
+    test_size: float = Query(0.2, ge=0.1, le=0.4, description="Chronological test fraction"),
+    sector: str | None = Query(None, description="Filter by sector (exact, case-insensitive)"),
+    only_beating_baseline: bool = Query(False, description="Only stocks whose model beats the naive baseline on test RMSE"),
+    sort_by: Literal["symbol", "expected_change", "r2", "rmse_improvement"] = Query("symbol"),
+    order: Literal["asc", "desc"] = Query("asc"),
+    limit: int = Query(500, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    """Linear Regression prediction summary for EVERY stock in the universe in one call
+    (no symbol needed). Each row has the forecast, test R2/MAE/RMSE and baseline comparison;
+    use GET /api/stocks/{symbol}/predictive/linear-regression for the full chart series.
+    Model output only - not investment advice."""
+    source = scanner_universe.get_universe_source(universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {universe}")
+    key = f"tw:v1:predictive:linear-regression:{source.key}:{forecast_days}:{test_size}"
+    scan = await cache.get_or_compute(
+        key, lambda: _run_universe_prediction(db, source.key, forecast_days, test_size), ttl=3600
+    )
+
+    items = [LinearRegressionListItem.model_validate(r) for r in scan["results"]]
+    if sector:
+        items = [r for r in items if (r.sector or "").lower() == sector.lower()]
+    if only_beating_baseline:
+        items = [r for r in items if r.model_beats_baseline_rmse]
+    items.sort(key=SORT_KEYS[sort_by], reverse=(order == "desc"))
+    total = len(items)
+    data = LinearRegressionListResponse(
+        universe=source.key,
+        universe_label=source.label,
+        universe_size=scan["universe_size"],
+        forecast_horizon_days=forecast_days,
+        test_fraction=test_size,
+        results=items[offset : offset + limit],
+        unavailable_symbols=scan["unavailable_symbols"],
+        filters_applied={
+            "sector": sector, "onlyBeatingBaseline": only_beating_baseline, "sortBy": sort_by,
+            "order": order, "limit": limit, "offset": offset, "totalMatched": total,
+        },
+        data_source=lr.UNIVERSE_DATA_SOURCE,
+        data_updated_at=scan["data_updated_at"],
+        notes=[
+            "Each stock is trained independently on its stored daily history with a chronological split.",
+            "Most stocks will not beat the naive 'tomorrow equals today' baseline; check modelBeatsBaselineRmse.",
+        ],
+    )
+    n_un = len(scan["unavailable_symbols"])
+    return ApiResponse(data=data, message=f"{n_un} symbol(s) could not be modelled." if n_un else None)

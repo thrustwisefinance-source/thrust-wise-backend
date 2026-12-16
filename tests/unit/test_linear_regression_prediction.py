@@ -193,3 +193,102 @@ def test_poor_model_warns_when_baseline_not_beaten():
     if out.baseline_comparison.model_beats_baseline_rmse is False:
         assert any("baseline" in w for w in out.warnings)
     assert out.disclaimer
+
+
+# ---------------------------------------------------------------------------
+# All stocks at once: GET /api/stocks/predictive/linear-regression
+# ---------------------------------------------------------------------------
+
+import types  # noqa: E402
+
+from app.database import get_db  # noqa: E402
+from app.scanners import data as scanner_data  # noqa: E402
+from app.scanners import universe as scanner_universe  # noqa: E402
+from app.services import cache  # noqa: E402
+
+LIST_URL = "/api/stocks/predictive/linear-regression"
+
+
+def rows_from(df):
+    return [
+        types.SimpleNamespace(date=i.date(), open=r.Open, high=r.High, low=r.Low, close=r.Close, volume=r.Volume)
+        for i, r in df.iterrows()
+    ]
+
+
+@pytest.fixture
+def list_client(monkeypatch):
+    members = [
+        types.SimpleNamespace(symbol=s, name=f"{s} Inc", sector=sec, industry="X")
+        for s, sec in (("AAA", "Tech"), ("BBB", "Energy"), ("CCC", "Tech"), ("DDD", "Tech"))
+    ]
+
+    async def fake_universe(db, key):
+        return members
+
+    async def fake_prices(db, symbols):
+        out = {
+            "AAA": rows_from(make_ohlcv(500, seed=1)),
+            "BBB": rows_from(make_ohlcv(500, seed=2)),
+            "CCC": rows_from(make_ohlcv(40, seed=3)),  # too short
+            "DDD": [],  # nothing stored
+        }
+        return {s: out[s] for s in symbols}
+
+    async def passthrough(key, fn, ttl=None):
+        return await fn()
+
+    monkeypatch.setattr(scanner_universe, "get_stock_universe", fake_universe)
+    monkeypatch.setattr(scanner_data, "load_prices_for_symbols", fake_prices)
+    monkeypatch.setattr(cache, "get_or_compute", passthrough)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(stocks_predictive.router, prefix="/api")
+
+    async def fake_db():
+        yield None
+
+    app.dependency_overrides[get_db] = fake_db
+    return TestClient(app)
+
+
+def test_all_stocks_returned_in_one_call(list_client):
+    r = list_client.get(LIST_URL + "?forecast_days=3")
+    assert r.status_code == 200
+    d = r.json()["data"]
+    assert [x["symbol"] for x in d["results"]] == ["AAA", "BBB"]
+    assert d["universeSize"] == 4 and d["forecastHorizonDays"] == 3
+    row = d["results"][0]
+    assert len(row["forecast"]) == 3 and row["companyName"] == "AAA Inc" and row["sector"] == "Tech"
+    assert {"r2", "mae", "rmse"} <= set(row["metrics"])
+    assert "expectedChangePct" in row and "modelBeatsBaselineRmse" in row
+    assert "historicalData" not in row and "testPredictions" not in row  # compact rows
+    assert set(d["unavailableSymbols"]) == {"CCC", "DDD"}
+    assert "disclaimer" in d
+
+
+def test_list_matches_single_symbol_result(list_client):
+    row = list_client.get(LIST_URL).json()["data"]["results"][0]
+    full = lr.run_linear_regression(
+        lr.normalize_ohlcv(make_ohlcv(500, seed=1)), symbol="AAA", period="x", forecast_days=5, test_fraction=0.2
+    )
+    assert row["metrics"]["rmse"] == full.metrics.rmse
+    assert row["forecastEndClose"] == full.forecast[-1].predicted_close
+
+
+def test_list_filters_sort_and_paging(list_client):
+    assert [x["symbol"] for x in list_client.get(LIST_URL + "?sector=energy").json()["data"]["results"]] == ["BBB"]
+    desc = list_client.get(LIST_URL + "?sort_by=symbol&order=desc").json()["data"]["results"]
+    assert [x["symbol"] for x in desc] == ["BBB", "AAA"]
+    paged = list_client.get(LIST_URL + "?limit=1&offset=1").json()["data"]
+    assert [x["symbol"] for x in paged["results"]] == ["BBB"] and paged["filtersApplied"]["totalMatched"] == 2
+
+
+def test_list_validation_and_unknown_universe(list_client):
+    assert list_client.get(LIST_URL + "?forecast_days=99").status_code == 422
+    assert list_client.get(LIST_URL + "?sort_by=bogus").status_code == 422
+    assert list_client.get(LIST_URL + "?universe=nope").status_code == 404
+
+
+def test_single_symbol_route_still_works_next_to_list_route(client):
+    assert client.get(URL).status_code == 200
