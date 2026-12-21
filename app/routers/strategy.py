@@ -26,7 +26,6 @@ from app.database import get_db
 from app.models import StockUniverseMember
 from app.routers.deps import load_prices, require_prices, resolve_meta
 from app.scanners import data as scanner_data
-from app.scanners import universe as scanner_universe
 from app.schemas import (
     ApiResponse,
     DiversificationHeatMapRequest,
@@ -170,28 +169,19 @@ async def _load_market_regime(db: AsyncSession) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# Quantitative valuation strategies 27-28: Graham valuation + Greenblatt
-# Magic Formula (services.strategies). Both ride on the existing
-# /etfs/{symbol}/strategies response (`quantitative_strategies` group):
-#   - Greenblatt is a stock-UNIVERSE ranking, so - like Factor Momentum - it
-#     is computed once, cached separately and attached to every response.
-#   - Graham is per-stock: for a stock symbol (a current member of an
-#     ingested stock universe) the same route returns the valuation
-#     strategies for that stock; for an ETF it reports "unavailable".
-# The cache key lives under the scanner cache prefix so a scanner refresh
-# (which re-ingests fundamentals) busts it automatically.
+# Quantitative valuation strategy 27: Graham valuation (services.strategies).
+# It rides on the existing /etfs/{symbol}/strategies response
+# (`quantitative_strategies` group). Graham is per-stock: for a stock symbol (a
+# current member of an ingested stock universe) the same route returns the
+# valuation strategy for that stock; for an ETF it reports "unavailable".
+# (Greenblatt Magic Formula is NOT an ETF strategy any more: it is a stock-
+# universe scanner, GET /api/scanners/quantitative_set3?scanner=greenblatt_magic_formula.)
 # ---------------------------------------------------------------------------
 
-VALUATION_DEFAULT_UNIVERSE = "sp500"
-GREENBLATT_CACHE_KEY_PREFIX = "tw:v1:scanner:greenblatt:"
 GRAHAM_NOT_APPLICABLE_ETF = (
     "Graham valuation applies to individual stocks, not ETFs. Request a stock "
     "symbol from an ingested universe (e.g. AAPL) on this same route."
 )
-
-
-class _ValuationNotReady(Exception):
-    """Raised inside the cached compute so an 'unavailable' result is never cached."""
 
 
 async def _find_stock_member(db: AsyncSession, symbol: str) -> StockUniverseMember | None:
@@ -204,111 +194,6 @@ async def _find_stock_member(db: AsyncSession, symbol: str) -> StockUniverseMemb
         .order_by(StockUniverseMember.universe.asc())
         .limit(1)
     )
-
-
-def _unavailable_magic_formula(universe_key: str, reasons: list[str]) -> dict:
-    return {
-        "status": strategies.UNAVAILABLE,
-        "unavailable_reasons": reasons,
-        "universe": universe_key,
-        "methodology": strategies.MAGIC_FORMULA_METHODOLOGY,
-        "disclaimer": strategies.MAGIC_FORMULA_DISCLAIMER,
-    }
-
-
-async def _run_greenblatt(db: AsyncSession, universe_key: str) -> dict:
-    """Universe-wide Magic Formula screen (the expensive compute wrapped by
-    cache.get_or_compute). One DB query for the members, one for all
-    fundamentals snapshots - no per-stock queries or provider calls."""
-    members = await scanner_universe.get_stock_universe(db, universe_key)
-    if not members:
-        raise _ValuationNotReady(
-            f"Universe '{universe_key}' has not been ingested yet "
-            "(POST /api/admin/scanners/refresh)."
-        )
-    snapshots = await scanner_data.load_fundamentals_snapshots(db, [m.symbol for m in members])
-    candidates = []
-    for m in members:
-        snapshot = snapshots.get(m.symbol)
-        candidates.append(
-            scanner_data.build_magic_formula_candidate(
-                m.symbol,
-                (snapshot.company_name if snapshot else None) or m.name,
-                (snapshot.sector if snapshot else None) or m.sector,
-                (snapshot.industry if snapshot else None) or m.industry,
-                scanner_data.valuation_inputs_from_snapshot(snapshot),
-            )
-        )
-    screen = strategies.screen_magic_formula(candidates, universe_key)
-    if not screen["ranked_count"] and screen["excluded_by_reason"].get("no_fundamentals_data") == len(members):
-        raise _ValuationNotReady(
-            "Valuation inputs (EBIT, balance sheet, enterprise value) have not been "
-            "ingested yet; run a scanner fundamentals refresh."
-        )
-    screen["data_updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    return screen
-
-
-async def _load_magic_formula_view(
-    db: AsyncSession, universe_key: str, requested_symbol: str | None
-) -> dict:
-    """Greenblatt response object: top-N rows + the requested stock's own
-    row. Never raises - provider/DB trouble becomes an explicit
-    'unavailable' object (logged), so it can't break the rest of the response."""
-    try:
-        screen = await cache.get_or_compute(
-            f"{GREENBLATT_CACHE_KEY_PREFIX}{universe_key}",
-            lambda: _run_greenblatt(db, universe_key),
-        )
-    except _ValuationNotReady as exc:
-        return _unavailable_magic_formula(universe_key, [str(exc)])
-    except Exception:  # must not break the strategies response
-        logger.exception("Greenblatt Magic Formula computation failed")
-        return _unavailable_magic_formula(
-            universe_key, ["Magic Formula computation failed; see server logs."]
-        )
-
-    if not isinstance(screen, dict) or "ranked" not in screen:
-        return _unavailable_magic_formula(
-            universe_key, ["Magic Formula result is unavailable."]
-        )
-
-    source = scanner_universe.get_universe_source(universe_key)
-    ranked = screen["ranked"]
-    mine = None
-    if requested_symbol:
-        mine = next(
-            (r for r in ranked + screen["unranked"] if r.get("symbol") == requested_symbol), None
-        )
-    warnings = []
-    no_data = screen["excluded_by_reason"].get("no_fundamentals_data", 0)
-    if no_data:
-        warnings.append(
-            f"{no_data} universe member(s) have no ingested valuation inputs yet and are not ranked."
-        )
-    return {
-        "status": screen["status"],
-        "unavailable_reasons": [] if screen["status"] == strategies.AVAILABLE else [
-            "No stock in the universe has complete, valid inputs for both factors."
-        ],
-        "universe": universe_key,
-        "universe_label": source.label if source else universe_key,
-        "universe_size": screen["universe_size"],
-        "eligible_universe_definition": (
-            f"Current members of the '{universe_key}' stock universe, excluding financials and "
-            "utilities and any stock with missing/invalid EBIT, enterprise value or invested capital."
-        ),
-        "ranked_count": screen["ranked_count"],
-        "excluded_count": screen["excluded_count"],
-        "excluded_by_reason": screen["excluded_by_reason"],
-        "top_n": strategies.MAGIC_FORMULA_RESPONSE_TOP_N,
-        "top_ranked": ranked[: strategies.MAGIC_FORMULA_RESPONSE_TOP_N],
-        "requested_symbol_result": mine,
-        "methodology": strategies.MAGIC_FORMULA_METHODOLOGY,
-        "data_updated_at": screen.get("data_updated_at"),
-        "data_quality_warnings": warnings,
-        "disclaimer": strategies.MAGIC_FORMULA_DISCLAIMER,
-    }
 
 
 def _graham_unavailable(symbol: str, reasons: list[str]) -> dict:
@@ -396,15 +281,13 @@ async def _compute_graham_for_stock(db: AsyncSession, symbol: str) -> dict:
     return out
 
 
-def _with_valuation_strategies(result: dict, graham: dict, magic_formula: dict) -> dict:
-    """Copy of `result` with the two valuation strategies added as flat
-    fields and inside the Quantitative group (existing keys untouched)."""
+def _with_valuation_strategies(result: dict, graham: dict) -> dict:
+    """Copy of `result` with the Graham valuation strategy added as a flat
+    field and inside the Quantitative group (existing keys untouched)."""
     merged = dict(result)
     merged["graham_valuation"] = graham
-    merged["greenblatt_magic_formula"] = magic_formula
     quantitative = dict(merged.get("quantitative_strategies") or {})
     quantitative["graham_valuation"] = graham
-    quantitative["greenblatt_magic_formula"] = magic_formula
     merged["quantitative_strategies"] = quantitative
     return merged
 
@@ -524,15 +407,13 @@ async def get_strategy_analytics(symbol: str, db: AsyncSession = Depends(get_db)
     user input / EODHD network calls and therefore have dedicated routes below
     rather than being computed on every aggregated request.
 
-    Also carries two fundamental-valuation Quantitative strategies
-    (services.strategies Strategies 27-28), added WITHOUT a new endpoint
-    or cache-key change (they are attached after the cached ETF payload):
-    `graham_valuation` (per-stock; "unavailable" for ETFs) and
-    `greenblatt_magic_formula` (stock-universe ranking, cached separately,
-    attached to every response). A symbol that is not an ETF but is a
-    current member of an ingested stock universe is no longer a 404: it
-    returns only these two strategies for that stock (ETF price-based
-    strategies are not computed for stocks).
+    Also carries one fundamental-valuation Quantitative strategy
+    (services.strategies Strategy 27), added WITHOUT a new endpoint
+    or cache-key change (attached after the cached ETF payload):
+    `graham_valuation` (per-stock; "unavailable" for ETFs). A symbol that is
+    not an ETF but is a current member of an ingested stock universe is no
+    longer a 404: it returns only that strategy for that stock (ETF
+    price-based strategies are not computed for stocks).
     """
     try:
         meta = resolve_meta(symbol)
@@ -543,12 +424,11 @@ async def get_strategy_analytics(symbol: str, db: AsyncSession = Depends(get_db)
         if stock is None:
             raise
         graham = await _compute_graham_for_stock(db, stock.symbol)
-        magic = await _load_magic_formula_view(db, stock.universe, stock.symbol)
         return ApiResponse(
-            data=_with_valuation_strategies({}, graham, magic),
+            data=_with_valuation_strategies({}, graham),
             message=(
                 f"{stock.symbol} is a stock ({stock.universe}): only the Quantitative "
-                "valuation strategies (Graham Valuation, Greenblatt Magic Formula) apply; "
+                "valuation strategy (Graham Valuation) applies; "
                 "ETF price-based strategies are not computed for stocks."
             ),
         )
@@ -682,11 +562,10 @@ async def get_strategy_analytics(symbol: str, db: AsyncSession = Depends(get_db)
 
         await cache.set_json(cache_key, result)
 
-    # Strategies 27-28 (attached after the cached ETF payload; see docstring).
+    # Strategy 27 (attached after the cached ETF payload; see docstring).
     result = _with_valuation_strategies(
         result,
         _graham_unavailable(meta.symbol, [GRAHAM_NOT_APPLICABLE_ETF]),
-        await _load_magic_formula_view(db, VALUATION_DEFAULT_UNIVERSE, None),
     )
 
     # Insufficient history is not an error — surface it as an informational

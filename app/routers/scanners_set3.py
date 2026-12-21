@@ -34,9 +34,15 @@ from app.scanners.set_3_scanners.schemas.dividend import (
     DividendScreenerResponse,
     DividendStockResult,
 )
+from app.scanners import data as scanner_data
 from app.scanners.set_3_scanners.schemas.quantitative import (
+    GREENBLATT_SCANNER_ID,
     CompositeFilters,
     CompositeScanResponse,
+    GreenblattExcludedStock,
+    GreenblattFilters,
+    GreenblattScanResponse,
+    GreenblattSummary,
     Pagination,
     RankedStockScore,
     ScannerRequest,
@@ -47,6 +53,8 @@ from app.scanners.set_3_scanners.services import (
     stock_data_service,
 )
 from app.schemas.common import ApiResponse
+from app.schemas.strategy import MagicFormulaRow
+from app.services import strategies as magic_formula_engine
 
 logger = logging.getLogger(__name__)
 
@@ -364,28 +372,207 @@ async def _dividend_response(
 
 
 # ---------------------------------------------------------------------------
+# Greenblatt Magic Formula scanner
+#
+# Reuses the existing Magic Formula implementation (app.services.strategies:
+# compute_magic_formula_metrics / rank_magic_formula / screen_magic_formula) and the existing
+# candidate builder (app.scanners.data.build_magic_formula_candidate). The universe is read from
+# the database, ranked ONCE as a whole and cached; limit / offset only slice that ranked list.
+# ---------------------------------------------------------------------------
+
+GREENBLATT_CALCULATION_VERSION = "1.0.0"
+GREENBLATT_CACHE_TTL_SECONDS = 900
+_GREENBLATT_SORT_KEYS = {
+    "symbol": lambda r: str(r.symbol),
+    "earnings_yield": lambda r: (r.earnings_yield_rank is None, r.earnings_yield_rank or 0, str(r.symbol)),
+    "return_on_capital": lambda r: (r.return_on_capital_rank is None, r.return_on_capital_rank or 0, str(r.symbol)),
+}
+
+
+async def _run_greenblatt_scan(db: AsyncSession, source) -> dict:
+    """Whole-universe Magic Formula screen: one query for the members, one for all stored
+    fundamentals snapshots - no per-stock queries and no provider calls. One stock that cannot be
+    evaluated is excluded with a reason (screen_magic_formula isolates every candidate)."""
+    members = await scanner_universe.get_stock_universe(db, source.key)
+    if not members:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"The '{source.key}' universe has not been ingested yet. "
+                "Trigger a refresh via POST /api/admin/scanners/refresh."
+            ),
+        )
+    snapshots = await scanner_data.load_fundamentals_snapshots(db, [m.symbol for m in members])
+    candidates = []
+    for m in members:
+        try:
+            snapshot = snapshots.get(m.symbol)
+            candidates.append(
+                scanner_data.build_magic_formula_candidate(
+                    m.symbol,
+                    (snapshot.company_name if snapshot else None) or m.name,
+                    (snapshot.sector if snapshot else None) or m.sector,
+                    (snapshot.industry if snapshot else None) or m.industry,
+                    scanner_data.valuation_inputs_from_snapshot(snapshot),
+                )
+            )
+        except Exception:  # noqa: BLE001 - a malformed snapshot must not stop the scan
+            logger.warning("Magic Formula candidate build failed for %s", m.symbol, exc_info=True)
+            candidates.append(
+                {"symbol": m.symbol, "company_name": m.name, "sector": m.sector,
+                 "industry": m.industry, "no_data": True}
+            )
+    screen = await asyncio.to_thread(magic_formula_engine.screen_magic_formula, candidates, source.key)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return {
+        "as_of": now.date().isoformat(),
+        "universe_size": screen["universe_size"],
+        "ranked_count": screen["ranked_count"],
+        "excluded_count": screen["excluded_count"],
+        "excluded_by_reason": screen["excluded_by_reason"],
+        "ranked": screen["ranked"],
+        "unranked": screen["unranked"],
+        "data_updated_at": now.isoformat(),
+    }
+
+
+async def _greenblatt_response(
+    db: AsyncSession,
+    *,
+    universe: str,
+    sector: str | None,
+    sort: str,
+    limit: int,
+    offset: int,
+    use_cache: bool,
+) -> ApiResponse[GreenblattScanResponse]:
+    """Greenblatt Magic Formula over the whole universe (same automatic pattern as CANSLIM:
+    no symbol is ever passed). Ranking uses the complete evaluated universe; pagination only
+    slices the already-ranked list, so every page is consistent with every other page."""
+    source = scanner_universe.get_universe_source(universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {universe}")
+
+    as_of = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    fingerprint = cache_service.scanner_fingerprint(
+        GREENBLATT_SCANNER_ID, {}, GREENBLATT_CALCULATION_VERSION
+    )
+    key = cache_service.scanner_cache_key("greenblatt_universe", source.key, as_of, fingerprint)
+    scan = await cache_service.get_cached(key) if use_cache else None
+    if scan is None:
+        async with _lock_for(key):
+            scan = await cache_service.get_cached(key) if use_cache else None
+            if scan is None:
+                scan = await _run_greenblatt_scan(db, source)
+                if use_cache and scan["ranked_count"]:
+                    await cache_service.set_cached(key, scan, GREENBLATT_CACHE_TTL_SECONDS)
+
+    ranked = [MagicFormulaRow.model_validate(r) for r in scan["ranked"]]  # already in rank order
+    results = ranked
+    if sector:
+        results = [r for r in results if (r.sector or "").lower() == sector.lower()]
+    if sort != "rank":
+        results = sorted(results, key=_GREENBLATT_SORT_KEYS[sort])
+    total = len(results)
+    page = results[offset : offset + limit]
+
+    excluded = [
+        GreenblattExcludedStock(
+            symbol=r.get("symbol"), company_name=r.get("company_name"), sector=r.get("sector"),
+            reason=r.get("exclusion_reason"), warnings=list(r.get("data_quality_warnings") or []),
+        )
+        for r in scan["unranked"]
+    ]
+    available = scan["ranked_count"] > 0
+    reasons: list[str] = []
+    if not available:
+        no_data = scan["excluded_by_reason"].get("no_fundamentals_data", 0)
+        reasons.append(
+            "Valuation inputs (EBIT, balance sheet, enterprise value) have not been ingested yet; "
+            "run a scanner fundamentals refresh (POST /api/admin/scanners/refresh)."
+            if no_data == scan["universe_size"]
+            else "No stock in the universe has complete, valid inputs for both factors."
+        )
+    notes = [
+        "The whole universe is ranked once; limit/offset only page the ranked list, so rank and "
+        "overallPosition never change between pages.",
+        "rank order: combinedRank (earnings-yield rank + return-on-capital rank) ascending; ties are "
+        "broken by earnings-yield rank, then return-on-capital rank, then symbol.",
+        "Excluded stocks (financials/utilities, missing or invalid inputs, calculation errors) are "
+        "listed in `excluded` with a reason and are never given fabricated values or ranks.",
+    ]
+    if sector:
+        notes.append("A sector filter narrows the list only; ranks still refer to the whole universe.")
+
+    data = GreenblattScanResponse(
+        scan_status="complete" if available else "unavailable",
+        unavailable_reasons=reasons,
+        calculation_version=GREENBLATT_CALCULATION_VERSION,
+        as_of=scan["as_of"],
+        universe=source.key,
+        universe_label=source.label,
+        universe_size=scan["universe_size"],
+        eligible_universe_definition=(
+            f"Current members of the '{source.key}' stock universe, excluding financials and utilities "
+            "and any stock with missing/invalid EBIT, enterprise value or invested capital."
+        ),
+        summary=GreenblattSummary(
+            total_universe=scan["universe_size"],
+            evaluated=scan["ranked_count"],
+            excluded=scan["excluded_count"],
+            excluded_by_reason=scan["excluded_by_reason"],
+            ranked_total=scan["ranked_count"],
+        ),
+        filters_applied=GreenblattFilters(sector=sector, sort=sort),
+        pagination=Pagination(
+            total=total, limit=limit, offset=offset, returned=len(page),
+            has_more=offset + len(page) < total,
+        ),
+        results=page,
+        excluded=excluded,
+        methodology=magic_formula_engine.MAGIC_FORMULA_METHODOLOGY,
+        notes=notes,
+        disclaimer=magic_formula_engine.MAGIC_FORMULA_DISCLAIMER,
+        data_updated_at=scan.get("data_updated_at"),
+    )
+    message = (
+        f"{scan['excluded_count']} of {scan['universe_size']} universe symbol(s) were excluded "
+        "(see `excluded` for each reason)."
+        if scan["excluded_count"] and available
+        else (reasons[0] if reasons else None)
+    )
+    return ApiResponse(data=data, message=message)
+
+
+# ---------------------------------------------------------------------------
 # The single Set 3 quantitative scanner endpoint
 # ---------------------------------------------------------------------------
 
-ScannerChoice = Literal["technical_fundamental_composite_scoring", "dividend_stock_screener"]
+ScannerChoice = Literal[
+    "technical_fundamental_composite_scoring", "dividend_stock_screener", "greenblatt_magic_formula"
+]
 COMPOSITE_SORTS = ("rank", "symbol")
 DIVIDEND_SORTS = ("score", "yield", "growth", "payout", "symbol")
+GREENBLATT_SORTS = ("rank", "symbol", "earnings_yield", "return_on_capital")
 
 
 @router.get(
     "/quantitative_set3",
-    response_model=ApiResponse[CompositeScanResponse | DividendScreenerResponse],
+    response_model=ApiResponse[CompositeScanResponse | DividendScreenerResponse | GreenblattScanResponse],
 )
 async def get_quantitative_set3_scanner(
     scanner: ScannerChoice = Query(
         "technical_fundamental_composite_scoring",
-        description="Which Quantitative Set 3 scanner to run. Both scan the whole universe automatically.",
+        description="Which Quantitative Set 3 scanner to run. Each scans the whole universe automatically.",
     ),
     universe: str = Query(DEFAULT_UNIVERSE, description="Stock universe key, e.g. 'sp500'."),
     sector: str | None = Query(None, description="Filter by sector (exact, case-insensitive)"),
     sort: str | None = Query(
         None,
-        description="composite: rank (default) | symbol. dividend: score (default) | yield | growth | payout | symbol",
+        description=(
+            "composite: rank (default) | symbol. dividend: score (default) | yield | growth | payout | symbol. "
+            "greenblatt: rank (default) | symbol | earnings_yield | return_on_capital"
+        ),
     ),
     limit: int = Query(100, ge=1, le=MAX_PAGE_SIZE),
     offset: int = Query(0, ge=0),
@@ -416,15 +603,26 @@ async def get_quantitative_set3_scanner(
     ``scanner=technical_fundamental_composite_scoring`` (default; replaces the former POST):
     0-4 composite score with technical / fundamental breakdowns, ranked.
     ``scanner=dividend_stock_screener``: dividend quality, sustainability and cut-risk screening.
+    ``scanner=greenblatt_magic_formula``: Joel Greenblatt's Magic Formula - the whole universe is
+    ranked once (earnings yield + return on capital); ``limit`` / ``offset`` only page the ranked list.
     Screening analytics only - not investment advice.
     """
-    allowed = COMPOSITE_SORTS if scanner == "technical_fundamental_composite_scoring" else DIVIDEND_SORTS
+    allowed = {
+        "technical_fundamental_composite_scoring": COMPOSITE_SORTS,
+        "dividend_stock_screener": DIVIDEND_SORTS,
+        "greenblatt_magic_formula": GREENBLATT_SORTS,
+    }[scanner]
     if sort is not None and sort not in allowed:
         raise HTTPException(
             status_code=422,
             detail=f"Invalid sort '{sort}' for scanner '{scanner}'. Allowed: {', '.join(allowed)}",
         )
     sort = sort or allowed[0]
+    if scanner == "greenblatt_magic_formula":
+        return await _greenblatt_response(
+            db, universe=universe, sector=sector, sort=sort, limit=limit, offset=offset,
+            use_cache=use_cache,
+        )
     if scanner == "dividend_stock_screener":
         return await _dividend_response(
             db, universe=universe, min_yield=min_yield, max_payout_ratio=max_payout_ratio,

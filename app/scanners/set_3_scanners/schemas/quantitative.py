@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
 from app.schemas.common import CamelModel
+from app.schemas.strategy import MagicFormulaRow
 
 SCANNER_ID = "technical_fundamental_composite_scoring"
 MAX_SYMBOLS = 100
@@ -251,4 +252,62 @@ class CompositeScanResponse(CamelModel):
     # Summary of the WHOLE scan (before filters / pagination).
     summary: ScanSummary
     notes: list[str] = []
+    data_updated_at: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Greenblatt Magic Formula scanner (GET /api/scanners/quantitative_set3?scanner=greenblatt_magic_formula)
+# One row per ranked stock (MagicFormulaRow - the existing Magic Formula row model).
+# ---------------------------------------------------------------------------
+
+GREENBLATT_SCANNER_ID = "greenblatt_magic_formula"
+
+
+class GreenblattSummary(CamelModel):
+    """Whole-universe totals (before filters / pagination)."""
+
+    total_universe: int  # symbols retrieved from the stock universe
+    evaluated: int  # successfully evaluated AND ranked
+    excluded: int
+    excluded_by_reason: dict[str, int] = {}
+    ranked_total: int  # == evaluated; every ranked stock is returned across the pages
+
+
+class GreenblattExcludedStock(CamelModel):
+    symbol: str | None = None
+    company_name: str | None = None
+    sector: str | None = None
+    reason: str | None = None
+    warnings: list[str] = []
+
+
+class GreenblattFilters(CamelModel):
+    sector: str | None = None
+    sort: str = "rank"
+
+
+class GreenblattScanResponse(CamelModel):
+    scanner_id: str = GREENBLATT_SCANNER_ID
+    scanner_name: str = "Greenblatt Magic Formula"
+    category: str = "quantitative"
+    # complete = every universe member was ranked or deliberately excluded for a data/eligibility
+    # reason; unavailable = nothing could be ranked (see unavailable_reasons)
+    scan_status: Literal["complete", "unavailable"]
+    unavailable_reasons: list[str] = []
+    calculation_version: str
+    as_of: str
+    universe: str
+    universe_label: str | None = None
+    universe_size: int
+    eligible_universe_definition: str | None = None
+    summary: GreenblattSummary
+    filters_applied: GreenblattFilters = GreenblattFilters()
+    pagination: Pagination
+    # Ranked stocks, best first. ``overall_position`` is the rank in the WHOLE evaluated universe
+    # (never recomputed per page or per filter); ``combined_rank`` = earnings-yield rank + return-on-capital rank.
+    results: list[MagicFormulaRow]
+    excluded: list[GreenblattExcludedStock] = []
+    methodology: list[str] = []
+    notes: list[str] = []
+    disclaimer: str | None = None
     data_updated_at: str | None = None

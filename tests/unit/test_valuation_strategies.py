@@ -786,9 +786,6 @@ def seeded(api, monkeypatch):
         "BANK": _snapshot("BANK", A, sector="Financials"),
     }
 
-    async def get_universe(db, key):
-        return _members()
-
     async def load_snaps(db, symbols):
         return {s: snaps[s] for s in symbols if s in snaps}
 
@@ -799,7 +796,6 @@ def seeded(api, monkeypatch):
         return [SimpleNamespace(close=80.0, date=datetime.date(2026, 10, 20))]
 
     r = api.router
-    monkeypatch.setattr(r.scanner_universe, "get_stock_universe", get_universe)
     monkeypatch.setattr(r.scanner_data, "load_fundamentals_snapshots", load_snaps)
     monkeypatch.setattr(r, "_find_stock_member", find_member)
     monkeypatch.setattr(r, "load_prices", load_prices)
@@ -829,7 +825,7 @@ class TestRouteIntegration:
             "message": "Unknown ETF symbol: NOPE",
         }
 
-    def test_stock_symbol_returns_both_strategies(self, seeded):
+    def test_stock_symbol_returns_graham_only_greenblatt_is_a_scanner(self, seeded):
         resp = seeded.client.get("/api/etfs/CCC/strategies")
         assert resp.status_code == 200, resp.text
         data = resp.json()["data"]
@@ -841,31 +837,12 @@ class TestRouteIntegration:
         assert g["aaaYieldAsOf"] == "2026-10-20" and g["marketPriceAsOf"].startswith(
             "2026-10-20"
         )
-        mf = data["greenblattMagicFormula"]
-        assert mf["status"] == "available"
-        assert [r["symbol"] for r in mf["topRanked"]] == ["CCC", "BBB", "AAA"]
-        assert mf["requestedSymbolResult"]["symbol"] == "CCC"
-        assert mf["requestedSymbolResult"]["combinedRank"] == 3
-        assert mf["universeSize"] == 5 and mf["rankedCount"] == 3
-        assert mf["excludedByReason"] == {
-            "excluded_sector": 1,
-            "no_fundamentals_data": 1,
-        }
-        assert any(
-            "no ingested valuation inputs" in w for w in mf["dataQualityWarnings"]
-        )
+        # Greenblatt Magic Formula is a stock scanner now, never part of the ETF strategies response
+        assert "greenblattMagicFormula" not in data
         # category grouping: Quantitative only, no new top-level category
-        assert set(data["quantitativeStrategies"]) >= {
-            "grahamValuation",
-            "greenblattMagicFormula",
-        }
+        assert "grahamValuation" in data["quantitativeStrategies"]
+        assert "greenblattMagicFormula" not in data["quantitativeStrategies"]
         assert "message" in resp.json() and "stock" in resp.json()["message"]
-
-    def test_excluded_stock_gets_flagged_row_not_rank(self, seeded):
-        data = seeded.client.get("/api/etfs/BANK/strategies").json()["data"]
-        row = data["greenblattMagicFormula"]["requestedSymbolResult"]
-        assert row["ranked"] is False and row["combinedRank"] is None
-        assert row["exclusionReason"] == "excluded_sector"
 
     def test_graham_unavailable_without_configured_yield(self, seeded, monkeypatch):
         monkeypatch.setattr(seeded.router.settings, "graham_aaa_yield_percent", None)
@@ -938,49 +915,11 @@ class TestRouteIntegration:
         )  # existing message logic intact
         assert body["grahamValuation"]["status"] == "unavailable"
         assert "not ETFs" in body["grahamValuation"]["unavailableReasons"][0]
-        assert body["greenblattMagicFormula"]["status"] == "available"
-        assert body["greenblattMagicFormula"]["requestedSymbolResult"] is None
+        assert "greenblattMagicFormula" not in body
+        assert "greenblattMagicFormula" not in body["quantitativeStrategies"]
         # the shared cached dict was not mutated (valuation is attached to a copy)
         assert "graham_valuation" not in cached_etf
         assert "graham_valuation" not in cached_etf["quantitative_strategies"]
-
-    def test_magic_formula_unavailable_when_universe_not_ingested(
-        self, api, monkeypatch
-    ):
-        async def empty(db, key):
-            return []
-
-        monkeypatch.setattr(api.router.scanner_universe, "get_stock_universe", empty)
-        view = asyncio.run(api.router._load_magic_formula_view(None, "sp500", None))
-        assert view["status"] == "unavailable"
-        assert "not been ingested" in view["unavailable_reasons"][0]
-
-    def test_magic_formula_unavailable_when_no_valuation_inputs_ingested(
-        self, api, monkeypatch
-    ):
-        async def members(db, key):
-            return _members()
-
-        async def none(db, symbols):
-            return {}
-
-        monkeypatch.setattr(api.router.scanner_universe, "get_stock_universe", members)
-        monkeypatch.setattr(
-            api.router.scanner_data, "load_fundamentals_snapshots", none
-        )
-        view = asyncio.run(api.router._load_magic_formula_view(None, "sp500", None))
-        assert view["status"] == "unavailable"
-        assert "refresh" in view["unavailable_reasons"][0]
-
-    def test_unexpected_failure_becomes_unavailable_not_500(self, api, monkeypatch):
-        async def boom(db, key):
-            raise RuntimeError("db down")
-
-        monkeypatch.setattr(api.router.scanner_universe, "get_stock_universe", boom)
-        view = asyncio.run(api.router._load_magic_formula_view(None, "sp500", None))
-        assert view["status"] == "unavailable"
-        assert "failed" in view["unavailable_reasons"][0]
-
 
 # ---------------------------------------------------------------------------
 # Regression: existing identifiers / categories / response structure
@@ -1029,7 +968,6 @@ class TestRegression:
         # the two new strategies live in the EXISTING Quantitative category only
         assert list(QuantitativeStrategies.model_fields)[6:] == [
             "graham_valuation",
-            "greenblatt_magic_formula",
             # article-based Strategy 32 (appended)
             "crash_warning",
         ]
@@ -1052,7 +990,7 @@ class TestRegression:
         from app.schemas import StrategyAnalytics
 
         fields = StrategyAnalytics.model_fields
-        assert "graham_valuation" in fields and "greenblatt_magic_formula" in fields
+        assert "graham_valuation" in fields and "greenblatt_magic_formula" not in fields
         assert all(not f.is_required() for f in fields.values())
         for original in (
             "ema50_rsi",

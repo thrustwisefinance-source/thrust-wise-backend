@@ -1498,33 +1498,6 @@ class MagicFormulaRow(CamelModel):
     data_quality_warnings: list[str] = Field(default_factory=list)
 
 
-class GreenblattMagicFormulaStrategy(CamelModel):
-    """Greenblatt Magic Formula ranking over a stock universe (cross-
-    sectional, like Factor Momentum it is computed once and cached, and
-    shown on every symbol's response). `top_ranked` holds the best
-    `top_n` rows by combined rank (lower is better); `requested_symbol_result`
-    is the requested stock's own row when the request was for a stock in the
-    universe. A relative ranking only - not an absolute quality guarantee.
-    """
-
-    status: str  # "available" | "unavailable"
-    unavailable_reasons: list[str] = Field(default_factory=list)
-    universe: str | None = None
-    universe_label: str | None = None
-    universe_size: int | None = None
-    eligible_universe_definition: str | None = None
-    ranked_count: int | None = None
-    excluded_count: int | None = None
-    excluded_by_reason: dict[str, int] = Field(default_factory=dict)
-    top_n: int | None = None
-    top_ranked: list[MagicFormulaRow] = Field(default_factory=list)
-    requested_symbol_result: MagicFormulaRow | None = None
-    methodology: list[str] = Field(default_factory=list)
-    data_updated_at: str | None = None
-    data_quality_warnings: list[str] = Field(default_factory=list)
-    disclaimer: str | None = None
-
-
 # ---------------------------------------------------------------------------
 # Strategies 29-32: article-based additions (see the matching section in
 # services.strategies for methodology, assumptions and limitations):
@@ -2002,7 +1975,6 @@ class QuantitativeStrategies(CamelModel):
     wavelet_trend_filter: WaveletTrendStrategy | None = None
     first_passage_time: FirstPassageTimeStrategy | None = None
     graham_valuation: GrahamValuationStrategy | None = None
-    greenblatt_magic_formula: GreenblattMagicFormulaStrategy | None = None
     crash_warning: CrashWarningStrategy | None = None
 
 
@@ -2086,11 +2058,10 @@ class StrategyAnalytics(CamelModel):
     pivot_levels: PivotLevelsStrategy | None = None
     cpr: CprStrategy | None = None
     ta_candles_trend_health: TaCandlesTrendHealthStrategy | None = None
-    # Strategies 27-28 (Quantitative, fundamental valuation): Graham
-    # growth-valuation (per-stock) and Greenblatt Magic Formula (stock-
-    # universe ranking). Always an object with a `status`, never silently null.
+    # Strategy 27 (Quantitative, fundamental valuation): Graham growth-valuation
+    # (per-stock). Always an object with a `status`, never silently null.
+    # (Greenblatt Magic Formula moved to the Quantitative Set 3 stock scanners.)
     graham_valuation: GrahamValuationStrategy | None = None
-    greenblatt_magic_formula: GreenblattMagicFormulaStrategy | None = None
     # Strategies 29, 31, 32 (single-ETF, all symbols): Seasonal Performance
     # Heat Map (calendar), EMA + Bollinger + ATR backtest (technical) and the
     # experimental Technical Crash-Warning indicator (quantitative / risk).

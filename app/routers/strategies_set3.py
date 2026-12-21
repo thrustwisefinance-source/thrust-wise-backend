@@ -44,7 +44,7 @@ import datetime
 import logging
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -320,6 +320,29 @@ def _select(csv: str | None) -> list[str]:
     return list(dict.fromkeys(keys))
 
 
+CG_NOT_SELECTED_REASON = (
+    "Not run: compound_growth_calculator is opt-in. Request it with "
+    "?strategies=compound_growth_calculator and its cg_* parameters "
+    "(cg_initial_investment, cg_annual_contribution, cg_annual_return, cg_years, "
+    "cg_compounding_frequency, cg_contribution_frequency, cg_contribution_timing)."
+)
+CG_INPUT_PARAMS = ("cg_initial_investment", "cg_annual_contribution", "cg_annual_return", "cg_years")
+
+
+def _missing_cg_inputs(request: Request | None, p: CompoundGrowthParams) -> str | None:
+    """A projection of nothing is not a result: tell the client which inputs to supply
+    instead of silently returning a zero-value calculation built from defaults."""
+    if p.initial_investment > 0 or p.annual_contribution > 0:
+        return None
+    given = set(request.query_params) if request is not None else set()
+    missing = [k for k in ("cg_initial_investment", "cg_annual_contribution") if k not in given]
+    return (
+        "Nothing to project: provide cg_initial_investment and/or cg_annual_contribution greater than 0 "
+        f"(missing: {', '.join(missing) or 'values > 0'}). Optional: cg_annual_return (default {p.annual_return:g}), "
+        f"cg_years (default {p.years}), cg_compounding_frequency, cg_contribution_frequency, cg_contribution_timing."
+    )
+
+
 async def _newest_price_date(db: AsyncSession, symbol: str) -> datetime.date | None:
     return await db.scalar(
         select(func.max(DailyPrice.date)).where(DailyPrice.symbol == symbol)
@@ -506,6 +529,7 @@ async def get_quantitative_set3_with_articles(
     ic_p: ShortIronCondorParams = Depends(ic_params),
     cg_p: CompoundGrowthParams = Depends(cg_params),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ):
     """Set 3 quantitative strategies: Randomized Investment Simulation (existing),
     Asymmetric Volatility Persistence, Fed Model Relative Valuation, Bayesian Return
@@ -533,6 +557,9 @@ async def get_quantitative_set3_with_articles(
         except Exception:  # noqa: BLE001 - isolation boundary, like every other strategy
             logger.exception("Compound growth calculation failed")
             unavailable[COMPOUND_GROWTH_ID] = "Computation failed; please try again later."
+        missing_cg = _missing_cg_inputs(request, cg_p)
+        if missing_cg:
+            unavailable[COMPOUND_GROWTH_ID] = missing_cg
     registry_keys = [k for k in REGISTRY_STRATEGY_IDS if k in selected]
     if registry_keys:
         values, reasons = await _run_registry_strategies(
@@ -571,6 +598,11 @@ async def get_quantitative_set3_with_articles(
     )
     cg_result = out.compound_growth_calculator
     message = "; ".join(f"{k}: {v}" for k, v in unavailable.items()) or None
+    if COMPOUND_GROWTH_ID not in selected and not strategies:
+        # Opt-in strategy that was not requested: say why its field is null instead of
+        # leaving a silent null (kept out of `message`, so default responses read as before).
+        unavailable[COMPOUND_GROWTH_ID] = CG_NOT_SELECTED_REASON
+        data.unavailable = unavailable
     if message is None and cg_result is not None and cg_p.target_amount is not None:
         message = cg_result.target.message
     return ApiResponse(data=data, message=message)
