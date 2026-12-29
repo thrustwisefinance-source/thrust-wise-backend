@@ -230,4 +230,30 @@ def test_unknown_universe_and_empty_prices(env):
     r = env.get(URL + "?use_cache=false")
     assert r.status_code == 200 and r.json()["data"]["results"] == []
     assert r.json()["data"]["summary"]["insufficientHistory"] == 2
-    assert "No stored daily prices" in r.json()["message"]
+    assert "No price history" in r.json()["message"]
+
+
+def test_missing_stored_prices_are_filled_from_the_provider(env, monkeypatch):
+    from app.scanners import price_fill
+
+    recent = pd.bdate_range(end=pd.Timestamp.now().normalize() - pd.Timedelta(days=1), periods=5)
+    env.state["series"] = {"UP": flat().iloc[:0], "DOWN": flat().iloc[:0]}  # members, nothing stored
+    asked: list = []
+
+    def download(symbols, start, end):
+        asked.extend(symbols)
+        return {"UP": pd.Series([100, 100, 100, 100, 110.0], index=recent)}  # DOWN: provider has nothing
+
+    monkeypatch.setattr(price_fill, "_download_blocking", download)
+    monkeypatch.setattr(scanners_set3, "_load_close_series", _nothing_stored)
+    r = env.get(URL + "?use_cache=false")
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert sorted(asked) == ["DOWN", "UP"]
+    assert [x["symbol"] for x in data["results"]] == ["UP"]
+    assert data["summary"]["evaluated"] == 1 and data["summary"]["insufficientHistory"] == 1
+    assert any("fetched live" in n for n in data["notes"])
+
+
+async def _nothing_stored(db, symbols, days):
+    return {}

@@ -47,6 +47,7 @@ from app.scanners.set_3_scanners.schemas.dividend import (
     DividendStockResult,
 )
 from app.scanners import data as scanner_data
+from app.scanners import price_fill
 from app.scanners.set_3_scanners.schemas.quantitative import (
     GREENBLATT_SCANNER_ID,
     CompositeFilters,
@@ -615,7 +616,12 @@ async def _run_technical_scan(db: AsyncSession, source, scanner: str, p: dict) -
     )
     # EMA needs a warm-up beyond its period to settle; keep extra history for it.
     extra = 60 if p.get("ma_type") == "ema" else 0
-    series = await _load_close_series(db, symbols, tech.history_calendar_days(min_bars + extra))
+    calendar_days = tech.history_calendar_days(min_bars + extra)
+    stored = await _load_close_series(db, symbols, calendar_days)
+    # stored prices first; Yahoo only for symbols that are missing / too short / stale
+    series, fill = await price_fill.fill_missing_prices(
+        stored, symbols, min_bars=min_bars, calendar_days=calendar_days
+    )
     series = {s: series.get(s, pd.Series(dtype=float)) for s in symbols}
     if scanner == DAILY_PRICE_MOMENTUM_ID:
         outcome = await asyncio.to_thread(
@@ -635,6 +641,7 @@ async def _run_technical_scan(db: AsyncSession, source, scanner: str, p: dict) -
             )
         )
     return {
+        "live_fill": fill,
         "as_of": outcome.as_of,
         "universe_size": len(members),
         "summary": outcome.summary.model_dump(mode="json", by_alias=False),
@@ -689,11 +696,18 @@ async def _technical_response(
     notes = [
         "All matches are returned in one response (no pagination); `summary` counts every stock "
         "before the sector / classification / signal filters.",
-        "Price basis: adjusted close from the stored daily prices (falls back to close).",
+        "Price basis: adjusted close. Stored daily prices are used first; symbols with missing or "
+        "stale stored history are downloaded from Yahoo Finance.",
         "Stocks with too little history, or whose newest price is more than "
         f"{tech.STALE_AFTER_DAYS} days older than the universe's newest price, are counted "
         "(insufficientHistory / stale) but not evaluated.",
     ]
+    fill = scan.get("live_fill") or {}
+    if fill.get("requested"):
+        notes.append(
+            f"{fill['filled']} of {fill['requested']} symbol(s) without usable stored prices were "
+            "fetched live from Yahoo Finance."
+        )
     data = TechnicalScanResponse(
         scanner=scanner, scanner_name=_TECH_NAMES[scanner], calculation_version=tech.CALCULATION_VERSION,
         as_of=scan["as_of"], universe=source.key, universe_label=source.label,
@@ -713,7 +727,10 @@ async def _technical_response(
         if skipped else None
     )
     if scan["summary"]["evaluated"] == 0:
-        message = "No stored daily prices are available for this universe yet."
+        message = (
+            "No price history is available: nothing usable is stored and Yahoo Finance returned none. "
+            "Try again, or run POST /api/admin/scanners/refresh."
+        )
     return ApiResponse(data=data, message=message)
 
 

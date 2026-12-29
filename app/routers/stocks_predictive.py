@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.scanners import data as scanner_data
+from app.scanners import price_fill
 from app.scanners import universe as scanner_universe
 from app.schemas.common import ApiResponse
 from app.schemas.stocks_predictive import (
@@ -246,6 +247,11 @@ async def predict_dct_vmd(
     symbols = [str(m.symbol).upper() for m in members]
     meta = {str(m.symbol).upper(): {"name": m.name, "sector": m.sector} for m in members}
     closes = await _load_universe_closes(db, symbols, req.history_bars)
+    # stored prices first; Yahoo only for symbols that are missing / too short / stale
+    closes, _ = await price_fill.fill_missing_prices(
+        closes, symbols, min_bars=dv.MIN_BARS, calendar_days=int(req.history_bars * 1.55) + 10
+    )
+    closes = {s: v.tail(req.history_bars) for s, v in closes.items()}
     no_history = [s for s in symbols if s not in closes]
     series = {s: closes[s] for s in symbols if s in closes}
 
@@ -256,7 +262,7 @@ async def predict_dct_vmd(
     run = await dv.forecast_universe(
         series, meta, cfg, time_budget_seconds=req.time_budget_seconds, use_cache=req.use_cache
     )
-    failures = [DctVmdFailure(symbol=s, reason="No stored price history yet.") for s in no_history]
+    failures = [DctVmdFailure(symbol=s, reason="No price history: none stored and none returned by Yahoo Finance.") for s in no_history]
     failures += [DctVmdFailure.model_validate(f) for f in run["failures"]]
     results = [DctVmdStockResult.model_validate(r) for r in run["results"]]
     results.sort(key=lambda r: r.symbol)
@@ -268,7 +274,8 @@ async def predict_dct_vmd(
         results=results, failures=failures, cache_hits=run["cache_hits"],
         elapsed_seconds=run["elapsed_seconds"], methodology=DCT_VMD_METHODOLOGY,
         notes=[
-            "Prices are the stored adjusted closes; forecast dates skip weekends only (not market holidays).",
+            "Prices are adjusted closes (stored first, Yahoo Finance when missing or stale); forecast "
+            "dates skip weekends only (not market holidays).",
             "The live forecast re-uses the networks trained on the training segment (no refit on the test data).",
             "Most stocks will not beat the naive baseline out of sample; check metrics.rmseImprovementPct.",
         ],

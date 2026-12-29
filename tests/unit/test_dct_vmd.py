@@ -219,7 +219,7 @@ def test_endpoint_processes_the_whole_universe_with_partial_failures(client):
     assert d["complete"] is True and d["model"] == "DCT-MFRFNN, VMD-MFRFNN" and d["horizon"] == 5
     assert [x["symbol"] for x in d["results"]] == ["AAA", "BBB"]
     reasons = {f["symbol"]: f["reason"] for f in d["failures"]}
-    assert set(reasons) == {"CCC", "DDD"} and "No stored price history" in reasons["DDD"]
+    assert set(reasons) == {"CCC", "DDD"} and "No price history" in reasons["DDD"]
     row = d["results"][0]
     for f in ("symbol", "companyName", "lastClose", "lastDate", "dctMfrfnn", "vmdMfrfnn"):
         assert f in row, f

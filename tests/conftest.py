@@ -14,3 +14,12 @@ def _no_intraday_network(monkeypatch):
         return
     monkeypatch.setattr(technical, "_fetch_intraday", lambda symbol, interval: None)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_live_price_fill(monkeypatch):
+    """Universe scans must not reach Yahoo from tests; tests of the fallback override this."""
+    from app.scanners import price_fill
+
+    price_fill._memory.clear()
+    monkeypatch.setattr(price_fill, "_download_blocking", lambda symbols, start, end: {})
