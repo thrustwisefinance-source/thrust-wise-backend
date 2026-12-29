@@ -625,3 +625,111 @@ class ShortIronCondorResult(StrategyEnvelope):
     payoff_curve: list[IronCondorPayoffPoint] = []
     scenarios: list[IronCondorScenario] = []
     data_quality: IronCondorDataQuality | None = None
+# ===========================================================================
+# M2 Liquidity - Market Growth Divergence (Quantitative -> Macro / Liquidity)
+#   GET /api/etfs/{symbol}/strategies/quantitative_set3?strategies=money_flow_divergence&mfd_*
+#   Growth Divergence = M2 money-supply growth - S&P 500 growth (same period, percent points).
+# ===========================================================================
+
+MONEY_FLOW_DIVERGENCE_ID = "money_flow_divergence"
+MFD_MAX_HISTORY_POINTS = 600
+
+MfdSignal = Literal["liquidity_exceeds_market", "balanced", "market_exceeds_liquidity"]
+
+
+class MoneyFlowDivergenceParams(CamelModel):
+    """Validated ``mfd_*`` query parameters. Percent units: 5 = 5 percentage points."""
+
+    # Growth window in months (12 = year over year; 3 = quarterly; 1 = month over month).
+    growth_period_months: int = Field(12, ge=1, le=60)
+    lookback_years: int = Field(10, ge=2, le=40)
+    # |divergence| above this (percentage points) is classified as a signal; inside = "balanced".
+    divergence_threshold_pct: float = Field(5.0, ge=0, le=100)
+    # FRED series: M2SL = seasonally adjusted (default), M2NS = not seasonally adjusted.
+    m2_series: Literal["M2SL", "M2NS"] = "M2SL"
+    max_history_points: int = Field(240, ge=12, le=MFD_MAX_HISTORY_POINTS)
+
+
+class MfdPoint(CamelModel):
+    date: str  # month end, ISO
+    m2_level: float | None = None
+    sp500_level: float | None = None
+    m2_growth_pct: float | None = None
+    sp500_growth_pct: float | None = None
+    divergence_pct: float | None = None  # M2 growth - S&P 500 growth
+    signal: MfdSignal | None = None
+    liquidity_exceeds_market: bool | None = None
+
+
+class MfdCurrent(CamelModel):
+    date: str
+    m2_growth_pct: float
+    sp500_growth_pct: float
+    divergence_pct: float
+    signal: MfdSignal
+    liquidity_exceeds_market: bool
+    divergence_percentile: float | None = None  # rank of the latest value within the history (0-100)
+    divergence_zscore: float | None = None
+    months_in_current_regime: int | None = None  # consecutive months with the same sign of divergence
+
+
+class MfdEpisode(CamelModel):
+    start: str
+    end: str
+    months: int
+    peak_divergence_pct: float
+    ongoing: bool
+
+
+class MfdSummary(CamelModel):
+    observations: int
+    first_date: str
+    last_date: str
+    mean_divergence_pct: float | None = None
+    median_divergence_pct: float | None = None
+    max_divergence_pct: float | None = None
+    min_divergence_pct: float | None = None
+    months_liquidity_exceeds_market: int
+    share_liquidity_exceeds_market_pct: float | None = None
+    signal_counts: dict[str, int] = {}
+
+
+class MfdEtfContext(CamelModel):
+    """Selected-ETF growth over the SAME window, shown next to (never instead of) the S&P 500 benchmark."""
+
+    symbol: str
+    etf_growth_pct: float | None = None  # latest growth over ``growth_period_months`` (adjusted close)
+    etf_minus_sp500_pct: float | None = None
+    m2_minus_etf_pct: float | None = None
+    as_of: str | None = None
+    note: str
+
+
+class MoneyFlowDivergenceResult(CamelModel):
+    strategy_id: str = MONEY_FLOW_DIVERGENCE_ID
+    strategy_name: str = "M2 Liquidity-Market Growth Divergence"
+    symbol: str
+    calculation_status: Literal["ok", "partial", "unavailable", "error"] = "ok"
+    category: Literal["quantitative"] = "quantitative"
+    subcategory: str = "Macro / Liquidity"
+    description: str = (
+        "Growth Divergence = M2 money-supply growth minus S&P 500 growth over the same window. "
+        "A positive divergence means liquidity grew faster than the equity market."
+    )
+    calculation_version: str
+    formula: str = "divergence = growth(M2, N months) - growth(S&P 500, N months)"
+    parameters: MoneyFlowDivergenceParams
+    data_availability: DataAvailability
+    current: MfdCurrent | None = None
+    summary: MfdSummary | None = None
+    history: list[MfdPoint] = []
+    episodes: list[MfdEpisode] = []
+    etf_context: MfdEtfContext | None = None
+    data_sources: dict[str, str] = {}
+    assumptions: list[str] = []
+    limitations: list[str] = []
+    warnings: list[str] = []
+    disclaimer: str = (
+        "Descriptive macro-liquidity indicator based on historical data; not a prediction, "
+        "trading signal or investment advice."
+    )

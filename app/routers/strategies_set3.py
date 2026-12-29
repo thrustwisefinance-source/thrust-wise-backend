@@ -94,17 +94,23 @@ from app.strategies.set_3_strategies.quantitative_models import (
     fed_model_relative_valuation as fed,
 )
 from app.strategies.set_3_strategies.quantitative_models import (
+    money_flow_divergence as mfd,
+)
+from app.strategies.set_3_strategies.quantitative_models import (
     short_iron_condor as ic,
 )
 from app.strategies.set_3_strategies.schemas.quantitative import (
     AVP_STRATEGY_ID,
     FED_STRATEGY_ID,
+    MONEY_FLOW_DIVERGENCE_ID,
     SHORT_IRON_CONDOR_ID,
     AsymmetricVolatilityResult,
     ContributionFrequency,
     CompoundingFrequency,
     ContributionTiming,
     FedModelResult,
+    MoneyFlowDivergenceParams,
+    MoneyFlowDivergenceResult,
     ShortIronCondorParams,
     ShortIronCondorResult,
 )
@@ -120,12 +126,15 @@ CATEGORY = "quantitative"
 FED_CACHE_TTL_SECONDS = 6 * 3600
 # Option quotes are delayed snapshots that move during the day: keep them only briefly.
 IC_CACHE_TTL_SECONDS = 300
+# M2 is monthly and the index month-end series only changes daily: cache for 6 hours.
+MFD_CACHE_TTL_SECONDS = 6 * 3600
 
 _TITLES = {
     RANDOMIZED_STRATEGY_ID: "Randomized Investment Simulation (Antifragility Experiment)",
     AVP_STRATEGY_ID: avp.DESCRIPTOR.name,
     FED_STRATEGY_ID: fed.DESCRIPTOR.name,
     SHORT_IRON_CONDOR_ID: ic.DESCRIPTOR.name,
+    MONEY_FLOW_DIVERGENCE_ID: mfd.NAME,
     COMPOUND_GROWTH_ID: "Compound Growth Calculator",
     BAYESIAN_STRATEGY_ID: BAYES_NAME,
     CONTROL_CHART_STRATEGY_ID: SPC_NAME,
@@ -207,6 +216,25 @@ def fed_params(
             neutral_band_pct=fed_neutral_band_pct,
             chart_max_points=fed_chart_max_points,
             include_granger=fed_include_granger,
+        )
+    except ValidationError as exc:
+        raise _validation_error(exc) from exc
+
+
+def mfd_params(
+    mfd_growth_period_months: int = Query(12, ge=1, le=60, description="Growth window in months (12 = year over year)"),
+    mfd_lookback_years: int = Query(10, ge=2, le=40, description="Years of monthly history"),
+    mfd_divergence_threshold_pct: float = Query(5.0, ge=0, le=100, description="|divergence| (percentage points) above which a signal is raised"),
+    mfd_m2_series: Literal["M2SL", "M2NS"] = Query("M2SL", description="FRED M2 series (SL = seasonally adjusted)"),
+    mfd_max_history_points: int = Query(240, ge=12, le=600, description="Max monthly points returned in history"),
+) -> MoneyFlowDivergenceParams:
+    try:
+        return MoneyFlowDivergenceParams(
+            growth_period_months=mfd_growth_period_months,
+            lookback_years=mfd_lookback_years,
+            divergence_threshold_pct=mfd_divergence_threshold_pct,
+            m2_series=mfd_m2_series,
+            max_history_points=mfd_max_history_points,
         )
     except ValidationError as exc:
         raise _validation_error(exc) from exc
@@ -424,6 +452,44 @@ async def _run_fed(
     )
 
 
+async def _run_money_flow_divergence(
+    db: AsyncSession, symbol: str, params: MoneyFlowDivergenceParams
+) -> MoneyFlowDivergenceResult:
+    async def run() -> MoneyFlowDivergenceResult:
+        today = data_service.utc_today()
+        key = cache_service.strategy_cache_key(
+            CATEGORY, symbol, today.isoformat(),
+            cache_service.strategy_fingerprint(
+                MONEY_FLOW_DIVERGENCE_ID, params, mfd.CALCULATION_VERSION,
+                extra={"snapshot_date": today.isoformat()},
+            ),
+        )
+        cached = await cache_service.get_cached(key)
+        if cached is not None:
+            try:
+                return MoneyFlowDivergenceResult.model_validate(cached)
+            except Exception:  # noqa: BLE001
+                logger.warning("Ignoring unreadable Set 3 cache entry %s", key)
+        etf_prices = None
+        try:  # the ETF is context only; the benchmark is always the S&P 500
+            frame = await data_service.load_etf_price_frame(db, symbol)
+            if frame is not None and not frame.empty:
+                etf_prices = frame["price"]
+        except Exception:  # noqa: BLE001
+            logger.warning("MFD: no ETF price context for %s", symbol)
+        result = await mfd.run_money_flow_divergence(symbol, params, etf_prices, today=today)
+        if result.calculation_status == "ok":
+            await cache_service.set_cached(
+                key, result.model_dump(mode="json", by_alias=False), ttl=MFD_CACHE_TTL_SECONDS
+            )
+        return result
+
+    return await run_isolated(
+        mfd.DESCRIPTOR, run,
+        lambda msg: mfd.unavailable_result(symbol, params, msg, status="error"),
+    )
+
+
 async def _run_short_iron_condor(
     db: AsyncSession, symbol: str, params: ShortIronCondorParams
 ) -> ShortIronCondorResult:
@@ -528,6 +594,7 @@ async def get_quantitative_set3_with_articles(
     spc_p: ControlChartParams = Depends(control_chart_params),
     ic_p: ShortIronCondorParams = Depends(ic_params),
     cg_p: CompoundGrowthParams = Depends(cg_params),
+    mfd_p: MoneyFlowDivergenceParams = Depends(mfd_params),
     db: AsyncSession = Depends(get_db),
     request: Request = None,
 ):
@@ -537,7 +604,8 @@ async def get_quantitative_set3_with_articles(
 
     Opt-in (``strategies=...``): ``short_iron_condor`` (``ic_*`` parameters; options-based, may
     query the option chain) and ``compound_growth_calculator`` (``cg_*`` parameters; a pure
-    projection that needs no ETF data)."""
+    projection that needs no ETF data) and ``money_flow_divergence`` (``mfd_*`` parameters;
+    M2 growth minus S&P 500 growth from FRED + ^GSPC; the benchmark is never the selected ETF)."""
     meta = resolve_meta(symbol)  # 404 for unknown symbols, as everywhere else
     selected = _select(strategies)
     out = QuantitativeSet3ExtendedStrategies()
@@ -560,6 +628,12 @@ async def get_quantitative_set3_with_articles(
         missing_cg = _missing_cg_inputs(request, cg_p)
         if missing_cg:
             unavailable[COMPOUND_GROWTH_ID] = missing_cg
+    if MONEY_FLOW_DIVERGENCE_ID in selected:
+        out.money_flow_divergence = await _run_money_flow_divergence(db, meta.symbol, mfd_p)
+        if out.money_flow_divergence.calculation_status != "ok":
+            reason = "; ".join(out.money_flow_divergence.warnings) or out.money_flow_divergence.data_availability.message
+            if reason:
+                unavailable[MONEY_FLOW_DIVERGENCE_ID] = reason
     registry_keys = [k for k in REGISTRY_STRATEGY_IDS if k in selected]
     if registry_keys:
         values, reasons = await _run_registry_strategies(

@@ -8,7 +8,7 @@ from app.constants import BENCHMARK_SYMBOL, ETF_REGISTRY, FILTER_CATEGORIES
 from app.database import get_db
 from app.routers.deps import load_prices, require_prices, resolve_meta
 from app.schemas import ApiResponse, EtfDetails, EtfQuote, EtfSnapshot, PerformancePoint
-from app.services import analytics, cache, etf_analysis
+from app.services import analytics, cache, etf_analysis, etf_holdings
 
 logger = logging.getLogger(__name__)
 
@@ -69,12 +69,32 @@ async def get_etf_details(
     live: bool = Query(False, description="Refresh assets under management and dividend yield from the data provider (falls back to the static registry values)"),
     include_options: bool = Query(False, description="Add options metrics: expirations, put/call contracts, open interest and volume"),
     options_expirations: int = Query(1, ge=1, le=etf_analysis.MAX_OPTION_EXPIRATIONS, description="How many of the nearest expirations the options metrics cover"),
+    include_holdings: bool = Query(False, description="Add `holdingsExplorer`: the complete portfolio (symbol, company, weight, shares, market value, reporting date) from the latest SEC N-PORT filing"),
+    holdings_limit: int = Query(5000, ge=1, le=5000, description="Max holdings rows returned in `holdingsExplorer` (totals always cover the whole portfolio)"),
+    holdings_offset: int = Query(0, ge=0, description="Rows to skip in `holdingsExplorer`"),
+    refresh_holdings: bool = Query(False, description="Bypass the 24h holdings cache"),
     db: AsyncSession = Depends(get_db),
 ):
     """ETF details. Besides the existing fields (price, returns, risk metrics, holdings, ...)
     it carries the ETF Data Analysis fields: 52-week high/low, 30/90-day average volume and the
-    source of ``aum`` / ``dividend_yield``; ``live`` and ``include_options`` opt in to provider data."""
+    source of ``aum`` / ``dividend_yield``; ``live`` and ``include_options`` opt in to provider data.
+    ``include_holdings`` opts in to the complete holdings list (``holdingsExplorer``); the existing
+    ``holdings`` (top-10) field is unchanged."""
     meta = resolve_meta(symbol)
+    if include_holdings:
+        base = await get_etf_details(
+            symbol, live=live, include_options=include_options, options_expirations=options_expirations,
+            include_holdings=False, holdings_limit=holdings_limit, holdings_offset=holdings_offset,
+            refresh_holdings=False, db=db,
+        )
+        data = dict(base.data) if isinstance(base.data, dict) else base.data.model_dump(by_alias=False)
+        try:
+            payload = await etf_holdings.get_holdings(meta.symbol, refresh=refresh_holdings)
+        except Exception:  # noqa: BLE001 - holdings must never break the ETF details response
+            logger.warning("Holdings explorer failed for %s", meta.symbol, exc_info=True)
+            payload = etf_holdings.unavailable_payload(meta.symbol, "Holdings could not be retrieved; try again later.")
+        data["holdings_explorer"] = etf_holdings.paginate(payload, holdings_limit, holdings_offset)
+        return ApiResponse(data=data)
 
     extended = live or include_options
     cache_key = f"tw:v1:details:{meta.symbol}"

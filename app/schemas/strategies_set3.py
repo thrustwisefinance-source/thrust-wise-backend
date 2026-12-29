@@ -24,6 +24,7 @@ from app.strategies.set_3_strategies.schemas.quantitative import (
     AVP_STRATEGY_ID,
     COMPOUND_GROWTH_ID,
     FED_STRATEGY_ID,
+    MONEY_FLOW_DIVERGENCE_ID,
     SHORT_IRON_CONDOR_ID,
     AsymmetricVolatilityParams,
     AsymmetricVolatilityResult,
@@ -31,6 +32,8 @@ from app.strategies.set_3_strategies.schemas.quantitative import (
     CompoundGrowthResult,
     FedModelParams,
     FedModelResult,
+    MoneyFlowDivergenceParams,
+    MoneyFlowDivergenceResult,
     ShortIronCondorParams,
     ShortIronCondorResult,
 )
@@ -46,13 +49,17 @@ QUANTITATIVE_SET3_STRATEGY_KEYS: tuple[str, ...] = (
     CONTROL_CHART_STRATEGY_ID,
     SHORT_IRON_CONDOR_ID,
     COMPOUND_GROWTH_ID,
+    MONEY_FLOW_DIVERGENCE_ID,
 )
 # Network-bound / parameter-heavy strategies that run only when selected explicitly with
 # ?strategies=... so the default call stays fast and unchanged for existing clients.
-OPT_IN_STRATEGY_KEYS: tuple[str, ...] = (SHORT_IRON_CONDOR_ID, COMPOUND_GROWTH_ID)
+OPT_IN_STRATEGY_KEYS: tuple[str, ...] = (SHORT_IRON_CONDOR_ID, COMPOUND_GROWTH_ID, MONEY_FLOW_DIVERGENCE_ID)
 
 __all__ = [
     "COMPOUND_GROWTH_ID",
+    "MONEY_FLOW_DIVERGENCE_ID",
+    "MoneyFlowDivergenceParams",
+    "MoneyFlowDivergenceResult",
     "OPT_IN_STRATEGY_KEYS",
     "SHORT_IRON_CONDOR_ID",
     "ShortIronCondorParams",
@@ -75,6 +82,7 @@ class QuantitativeSet3ExtendedStrategies(CamelModel):
     statistical_control_chart_strategy: ControlChartResult | None = None
     short_iron_condor: ShortIronCondorResult | None = None
     compound_growth_calculator: CompoundGrowthResult | None = None
+    money_flow_divergence: MoneyFlowDivergenceResult | None = None
 
 
 class QuantitativeSet3ExtendedResponse(Set3CategoryBase):

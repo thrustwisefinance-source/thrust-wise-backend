@@ -23,13 +23,25 @@ import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+import pandas as pd
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.scanners import universe as scanner_universe
 from app.scanners.set_3_scanners.quantitative import dividend_screener as divs
 from app.scanners.set_3_scanners.quantitative import technical_fundamental_composite as tfcs
+from app.scanners.set_3_scanners.schemas.technical import (
+    DAILY_PRICE_MOMENTUM_ID,
+    MA_CROSSOVER_ID,
+    CrossoverRow,
+    MomentumRow,
+    TechnicalFilters,
+    TechnicalScanResponse,
+)
+from app.scanners.set_3_scanners.technical import technical_scanners as tech
+from app.models import DailyPrice
 from app.scanners.set_3_scanners.schemas.dividend import (
     DividendScreenerResponse,
     DividendStockResult,
@@ -542,6 +554,230 @@ async def _greenblatt_response(
         else (reasons[0] if reasons else None)
     )
     return ApiResponse(data=data, message=message)
+
+
+# ---------------------------------------------------------------------------
+# Technical Set 3 scanners (Daily Price Momentum, Moving Average Crossover)
+#
+#     GET /api/scanners/technical_set3?scanner=daily_price_momentum|moving_average_crossover
+#
+# Same automatic pattern as the quantitative scanners: the universe is read from the database,
+# every member is evaluated, the whole result is returned in ONE response (no pagination) and
+# the universe scan is cached per parameter set.
+# ---------------------------------------------------------------------------
+
+TECHNICAL_CACHE_TTL_SECONDS = 900
+TechnicalScannerChoice = Literal["daily_price_momentum", "moving_average_crossover"]
+MOMENTUM_SORTS = ("change_pct_desc", "change_pct_asc", "abs_change_pct", "symbol")
+CROSSOVER_SORTS = ("recent", "spread_pct", "symbol")
+_TECH_NAMES = {
+    DAILY_PRICE_MOMENTUM_ID: "Daily Price Momentum Scanner",
+    MA_CROSSOVER_ID: "Moving Average Crossover Scanner",
+}
+
+
+async def _load_close_series(
+    db: AsyncSession, symbols: list[str], calendar_days: int
+) -> dict[str, pd.Series]:
+    """One lean query (symbol, date, adjusted close / close) for the recent window only."""
+    cutoff = datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=calendar_days)
+    rows = (
+        await db.execute(
+            select(DailyPrice.symbol, DailyPrice.date, DailyPrice.adjusted_close, DailyPrice.close)
+            .where(DailyPrice.symbol.in_(symbols), DailyPrice.date >= cutoff)
+            .order_by(DailyPrice.symbol.asc(), DailyPrice.date.asc())
+        )
+    ).all()
+    dates: dict[str, list] = {}
+    values: dict[str, list] = {}
+    for sym, d, adj, close in rows:
+        px = adj if adj else close
+        if px:
+            dates.setdefault(sym, []).append(pd.Timestamp(d))
+            values.setdefault(sym, []).append(float(px))
+    return {s: pd.Series(values[s], index=pd.DatetimeIndex(dates[s])) for s in values}
+
+
+async def _run_technical_scan(db: AsyncSession, source, scanner: str, p: dict) -> dict:
+    members = await scanner_universe.get_stock_universe(db, source.key)
+    if not members:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"The '{source.key}' universe has not been ingested yet. "
+                "Trigger a refresh via POST /api/admin/scanners/refresh."
+            ),
+        )
+    symbols = [str(m.symbol).upper() for m in members]
+    meta = {str(m.symbol).upper(): (m.name, m.sector) for m in members}
+    min_bars = p["lookback_days"] + 1 if scanner == DAILY_PRICE_MOMENTUM_ID else (
+        p["slow_period"] + p["crossover_lookback_bars"] + 1
+    )
+    # EMA needs a warm-up beyond its period to settle; keep extra history for it.
+    extra = 60 if p.get("ma_type") == "ema" else 0
+    series = await _load_close_series(db, symbols, tech.history_calendar_days(min_bars + extra))
+    series = {s: series.get(s, pd.Series(dtype=float)) for s in symbols}
+    if scanner == DAILY_PRICE_MOMENTUM_ID:
+        outcome = await asyncio.to_thread(
+            lambda: tech.scan_daily_price_momentum(
+                series, meta, lookback_days=p["lookback_days"],
+                positive_threshold_pct=p["positive_threshold_pct"],
+                negative_threshold_pct=p["negative_threshold_pct"],
+                include_neutral=p["include_neutral"],
+            )
+        )
+    else:
+        outcome = await asyncio.to_thread(
+            lambda: tech.scan_moving_average_crossover(
+                series, meta, fast_period=p["fast_period"], slow_period=p["slow_period"],
+                ma_type=p["ma_type"], crossover_lookback_bars=p["crossover_lookback_bars"],
+                signal="any",
+            )
+        )
+    return {
+        "as_of": outcome.as_of,
+        "universe_size": len(members),
+        "summary": outcome.summary.model_dump(mode="json", by_alias=False),
+        "results": [r.model_dump(mode="json", by_alias=False) for r in outcome.rows],
+        "data_updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+
+async def _technical_response(
+    db: AsyncSession, *, scanner: str, universe: str, params: dict, sector: str | None,
+    classification: str | None, signal: str | None, sort: str, use_cache: bool,
+) -> ApiResponse[TechnicalScanResponse]:
+    source = scanner_universe.get_universe_source(universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {universe}")
+    as_of_day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    fingerprint = cache_service.scanner_fingerprint(scanner, params, tech.CALCULATION_VERSION)
+    key = cache_service.scanner_cache_key("technical_universe", source.key, as_of_day, fingerprint)
+    scan = await cache_service.get_cached(key) if use_cache else None
+    if scan is None:
+        async with _lock_for(key):
+            scan = await cache_service.get_cached(key) if use_cache else None
+            if scan is None:
+                scan = await _run_technical_scan(db, source, scanner, params)
+                if use_cache and scan["summary"]["evaluated"]:
+                    await cache_service.set_cached(key, scan, TECHNICAL_CACHE_TTL_SECONDS)
+
+    is_momentum = scanner == DAILY_PRICE_MOMENTUM_ID
+    rows = [(MomentumRow if is_momentum else CrossoverRow).model_validate(r) for r in scan["results"]]
+    if sector:
+        rows = [r for r in rows if (r.sector or "").lower() == sector.lower()]
+    if is_momentum and classification:
+        rows = [r for r in rows if r.classification == classification]
+    if not is_momentum and signal and signal != "any":
+        rows = [r for r in rows if r.signal == signal]
+    if is_momentum:
+        keys = {
+            "change_pct_desc": lambda r: (-r.change_pct, r.symbol),
+            "change_pct_asc": lambda r: (r.change_pct, r.symbol),
+            "abs_change_pct": lambda r: (-abs(r.change_pct), r.symbol),
+            "symbol": lambda r: r.symbol,
+        }
+    else:
+        keys = {
+            "recent": lambda r: (r.bars_since_crossover, r.symbol),
+            "spread_pct": lambda r: (-abs(r.spread_pct), r.symbol),
+            "symbol": lambda r: r.symbol,
+        }
+    rows.sort(key=keys[sort])
+
+    summary = scan["summary"]
+    notes = [
+        "All matches are returned in one response (no pagination); `summary` counts every stock "
+        "before the sector / classification / signal filters.",
+        "Price basis: adjusted close from the stored daily prices (falls back to close).",
+        "Stocks with too little history, or whose newest price is more than "
+        f"{tech.STALE_AFTER_DAYS} days older than the universe's newest price, are counted "
+        "(insufficientHistory / stale) but not evaluated.",
+    ]
+    data = TechnicalScanResponse(
+        scanner=scanner, scanner_name=_TECH_NAMES[scanner], calculation_version=tech.CALCULATION_VERSION,
+        as_of=scan["as_of"], universe=source.key, universe_label=source.label,
+        universe_size=scan["universe_size"], parameters=params,
+        filters_applied=TechnicalFilters(
+            sector=sector, classification=classification, signal=signal, sort=sort
+        ),
+        pagination=Pagination(total=len(rows), limit=len(rows), offset=0, returned=len(rows), has_more=False),
+        results=rows, summary=summary,
+        methodology=tech.MOMENTUM_METHODOLOGY if is_momentum else tech.CROSSOVER_METHODOLOGY,
+        notes=notes, data_updated_at=scan.get("data_updated_at"),
+    )
+    skipped = summary["insufficient_history"] + summary["stale"] + summary["error"]
+    message = (
+        f"{skipped} of {scan['universe_size']} symbol(s) could not be evaluated "
+        "(insufficient history, stale prices or errors); see summary."
+        if skipped else None
+    )
+    if scan["summary"]["evaluated"] == 0:
+        message = "No stored daily prices are available for this universe yet."
+    return ApiResponse(data=data, message=message)
+
+
+@router.get("/technical_set3", response_model=ApiResponse[TechnicalScanResponse])
+async def get_technical_set3_scanner(
+    scanner: TechnicalScannerChoice = Query(
+        "daily_price_momentum", description="Which technical scanner to run over the whole universe."
+    ),
+    universe: str = Query(DEFAULT_UNIVERSE, description="Stock universe key, e.g. 'sp500'."),
+    sector: str | None = Query(None, description="Filter by sector (exact, case-insensitive)"),
+    sort: str | None = Query(
+        None,
+        description=(
+            "momentum: change_pct_desc (default) | change_pct_asc | abs_change_pct | symbol. "
+            "crossover: recent (default) | spread_pct | symbol"
+        ),
+    ),
+    use_cache: bool = Query(True, description="Reuse the cached universe scan of the same parameters"),
+    # --- daily_price_momentum ---
+    lookback_days: int = Query(1, ge=1, le=260, description="[momentum] Trading bars for the % change (1 = daily)"),
+    positive_threshold_pct: float = Query(2.0, ge=0, le=1000, description="[momentum] Change >= this % is 'positive'"),
+    negative_threshold_pct: float = Query(2.0, ge=0, le=1000, description="[momentum] Change <= -this % is 'negative' (magnitude; a leading minus is ignored)"),
+    classification: Literal["positive", "negative", "neutral"] | None = Query(None, description="[momentum] Only this classification"),
+    include_neutral: bool = Query(False, description="[momentum] Also return stocks that crossed neither threshold"),
+    # --- moving_average_crossover ---
+    fast_period: int = Query(50, ge=2, le=400, description="[crossover] Fast moving-average period (bars)"),
+    slow_period: int = Query(200, ge=3, le=1000, description="[crossover] Slow moving-average period (bars)"),
+    ma_type: Literal["sma", "ema"] = Query("sma", description="[crossover] Moving-average type"),
+    crossover_lookback_bars: int = Query(1, ge=1, le=60, description="[crossover] Report crossovers from the last N bars (1 = latest bar)"),
+    signal: Literal["any", "bullish", "bearish"] = Query("any", description="[crossover] Only bullish / bearish crossovers"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stock Scanner -> Technical Set 3. One GET endpoint over the whole S&P 500 universe; all
+    matches come back in a single response.
+
+    ``scanner=daily_price_momentum``: stocks whose price change over ``lookback_days`` bars is at or
+    beyond the positive / negative thresholds. ``scanner=moving_average_crossover``: bullish
+    (fast MA crosses above slow MA) or bearish crossovers within ``crossover_lookback_bars``.
+    Screening analytics only - not investment advice.
+    """
+    is_momentum = scanner == DAILY_PRICE_MOMENTUM_ID
+    allowed = MOMENTUM_SORTS if is_momentum else CROSSOVER_SORTS
+    if sort is not None and sort not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid sort '{sort}' for scanner '{scanner}'. Allowed: {', '.join(allowed)}",
+        )
+    sort = sort or allowed[0]
+    if is_momentum:
+        params = {
+            "lookback_days": lookback_days, "positive_threshold_pct": positive_threshold_pct,
+            "negative_threshold_pct": negative_threshold_pct, "include_neutral": include_neutral,
+        }
+    else:
+        if fast_period >= slow_period:
+            raise HTTPException(status_code=422, detail="fast_period must be smaller than slow_period")
+        params = {
+            "fast_period": fast_period, "slow_period": slow_period, "ma_type": ma_type,
+            "crossover_lookback_bars": crossover_lookback_bars,
+        }
+    return await _technical_response(
+        db, scanner=scanner, universe=universe, params=params, sector=sector,
+        classification=classification, signal=signal, sort=sort, use_cache=use_cache,
+    )
 
 
 # ---------------------------------------------------------------------------

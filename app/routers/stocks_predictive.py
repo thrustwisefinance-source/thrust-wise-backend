@@ -1,7 +1,9 @@
 """
 Stock Analytics -> Predictive Analytics.
 
-    GET /api/stocks/{symbol}/predictive/linear-regression?period=2y&forecast_days=5
+    GET  /api/stocks/{symbol}/predictive/linear-regression?period=2y&forecast_days=5
+    GET  /api/stocks/predictive/linear-regression                (whole universe)
+    POST /api/stocks/predictive/dct-vmd                          (whole universe: DCT-MFRFNN + VMD-MFRFNN)
 
 Independent of the ETF strategies and the stock scanners; reuses the existing
 yfinance wrapper and the global error envelope.
@@ -24,11 +26,16 @@ from app.scanners import data as scanner_data
 from app.scanners import universe as scanner_universe
 from app.schemas.common import ApiResponse
 from app.schemas.stocks_predictive import (
+    DctVmdFailure,
+    DctVmdRequest,
+    DctVmdResponse,
+    DctVmdStockResult,
     LinearRegressionData,
     LinearRegressionListItem,
     LinearRegressionListResponse,
 )
 from app.services import cache
+from app.services import dct_vmd_forecasting as dv
 from app.services import linear_regression_prediction as lr
 
 logger = logging.getLogger(__name__)
@@ -169,3 +176,107 @@ async def list_linear_regression(
     )
     n_un = len(scan["unavailable_symbols"])
     return ApiResponse(data=data, message=f"{n_un} symbol(s) could not be modelled." if n_un else None)
+# ---------------------------------------------------------------------------
+# DCT-MFRFNN and VMD-MFRFNN for the whole universe in ONE request.
+# Methodology and the (documented) deviations from the paper: app/services/dct_vmd_forecasting.py
+# ---------------------------------------------------------------------------
+
+DCT_VMD_METHODOLOGY = [
+    "Two separate methods per stock: DCT-MFRFNN (causal DCT low-pass denoising -> fuzzy recurrent network) "
+    "and VMD-MFRFNN (variational mode decomposition -> one network per mode -> summed forecast).",
+    "Chronological train/test split; every training target stays inside the training segment, the "
+    "denoising/decomposition at any origin only sees data up to that origin (no look-ahead).",
+    "Metrics (MAE, RMSE, MAPE, directional accuracy) are out-of-sample, in price units, over evenly spaced "
+    "test origins and all horizon steps, next to a naive 'price stays flat' baseline (rmseImprovementPct).",
+    "The network is an MFRFNN-style model (triangular fuzzy rules, recurrent state units tuned by PSO, "
+    "ridge-least-squares linear consequents); it is not a line-by-line replication of the paper.",
+]
+
+
+async def _load_universe_closes(db: AsyncSession, symbols: list[str], bars: int) -> dict[str, pd.Series]:
+    """Lean read: the last ``bars`` adjusted closes (close as fallback) per symbol - no OHLCV frames."""
+    from sqlalchemy import select
+
+    from app.models import DailyPrice
+
+    cutoff = datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=int(bars * 1.55) + 10)
+    rows = (
+        await db.execute(
+            select(DailyPrice.symbol, DailyPrice.date, DailyPrice.adjusted_close, DailyPrice.close)
+            .where(DailyPrice.symbol.in_(symbols), DailyPrice.date >= cutoff)
+            .order_by(DailyPrice.symbol.asc(), DailyPrice.date.asc())
+        )
+    ).all()
+    dates: dict[str, list] = {}
+    values: dict[str, list] = {}
+    for sym, d, adj, close in rows:
+        px = adj if adj else close
+        if px:
+            dates.setdefault(sym, []).append(pd.Timestamp(d))
+            values.setdefault(sym, []).append(float(px))
+    return {s: pd.Series(v, index=pd.DatetimeIndex(dates[s])).tail(bars) for s, v in values.items()}
+
+
+@router.post("/predictive/dct-vmd", response_model=ApiResponse[DctVmdResponse])
+async def predict_dct_vmd(
+    body: DctVmdRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """DCT-MFRFNN and VMD-MFRFNN forecasts for EVERY stock of the universe (default S&P 500) in one
+    request - no symbol is passed. Each stock is processed independently (a failure is listed in
+    `failures` and never stops the others); results carry predictions and out-of-sample metrics for
+    both methods. Heavy work runs in small batches off the event loop under a time budget; finished
+    stocks are cached per data date and parameters, so if `pending > 0` simply call again to continue.
+    Statistical model output only - not investment advice."""
+    req = body or DctVmdRequest()
+    source = scanner_universe.get_universe_source(req.universe)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Unknown universe: {req.universe}")
+    members = await scanner_universe.get_stock_universe(db, source.key)
+    if not members:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Universe '{source.key}' has not been ingested yet. "
+                "Trigger a refresh via POST /api/admin/scanners/refresh."
+            ),
+        )
+    if req.max_stocks:
+        members = members[: req.max_stocks]
+    symbols = [str(m.symbol).upper() for m in members]
+    meta = {str(m.symbol).upper(): {"name": m.name, "sector": m.sector} for m in members}
+    closes = await _load_universe_closes(db, symbols, req.history_bars)
+    no_history = [s for s in symbols if s not in closes]
+    series = {s: closes[s] for s in symbols if s in closes}
+
+    cfg = dv.Config(
+        horizon=req.horizon, test_fraction=req.test_fraction, evaluation_origins=req.evaluation_origins,
+        dct_cutoff_percent=req.dct_cutoff_percent, vmd_modes=req.vmd_modes,
+    )
+    run = await dv.forecast_universe(
+        series, meta, cfg, time_budget_seconds=req.time_budget_seconds, use_cache=req.use_cache
+    )
+    failures = [DctVmdFailure(symbol=s, reason="No stored price history yet.") for s in no_history]
+    failures += [DctVmdFailure.model_validate(f) for f in run["failures"]]
+    results = [DctVmdStockResult.model_validate(r) for r in run["results"]]
+    results.sort(key=lambda r: r.symbol)
+    pending = len(run["pending"])
+    data = DctVmdResponse(
+        universe=source.key, universe_label=source.label, universe_size=len(symbols),
+        processed=len(results), failed=len(failures), pending=pending, complete=pending == 0,
+        model=dv.MODEL_NAME, horizon=req.horizon, test_fraction=req.test_fraction,
+        results=results, failures=failures, cache_hits=run["cache_hits"],
+        elapsed_seconds=run["elapsed_seconds"], methodology=DCT_VMD_METHODOLOGY,
+        notes=[
+            "Prices are the stored adjusted closes; forecast dates skip weekends only (not market holidays).",
+            "The live forecast re-uses the networks trained on the training segment (no refit on the test data).",
+            "Most stocks will not beat the naive baseline out of sample; check metrics.rmseImprovementPct.",
+        ],
+        data_updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    )
+    parts = []
+    if pending:
+        parts.append(f"{pending} stock(s) were not processed within the time budget; call again to continue (finished stocks are cached).")
+    if failures:
+        parts.append(f"{len(failures)} stock(s) could not be modelled; see failures.")
+    return ApiResponse(data=data, message=" ".join(parts) or None)

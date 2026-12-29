@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     scanner_fundamentals_max_age_hours: int = 72
     scanner_price_max_age_days: int = 5
 
+    # --- ETF holdings explorer (GET /api/etfs/{symbol}?include_holdings=true) ---
+    # SEC EDGAR requires automated clients to identify themselves. Set this to e.g.
+    # "YourApp/1.0 (ops@yourdomain.com)"; empty uses a generic client name.
+    sec_edgar_user_agent: str = ""
+
     # --- Graham growth-valuation formula (strategy `graham_valuation`) ---
     # The AAA corporate bond yield (percent units: 5.1 means 5.1%) has NO
     # data source in this backend (and no new provider is added for it), so

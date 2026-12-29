@@ -147,3 +147,96 @@ class LinearRegressionListResponse(CamelModel):
     data_updated_at: str
     notes: list[str] = []
     disclaimer: str = LINEAR_REGRESSION_DISCLAIMER
+# ---------------------------------------------------------------------------
+# DCT-MFRFNN and VMD-MFRFNN (POST /api/stocks/predictive/dct-vmd)
+# ---------------------------------------------------------------------------
+
+from pydantic import Field  # noqa: E402
+
+
+class DctVmdRequest(CamelModel):
+    """Request body. Everything has a default: ``{}`` forecasts the whole S&P 500."""
+
+    universe: str = Field("sp500", max_length=40, description="Stock universe key (default: S&P 500).")
+    horizon: int = Field(5, ge=1, le=10, description="Forecast steps (trading days). The paper uses 1, 3 and 5.")
+    test_fraction: float = Field(0.2, ge=0.1, le=0.4, description="Chronological test share of the history.")
+    history_bars: int = Field(750, ge=300, le=1500, description="Most recent daily bars used per stock.")
+    evaluation_origins: int = Field(12, ge=3, le=40, description="Evenly spaced test origins the metrics are computed on.")
+    dct_cutoff_percent: float = Field(85.0, ge=50, le=95, description="Share (%) of highest DCT frequencies removed.")
+    vmd_modes: int = Field(4, ge=2, le=6, description="Number of VMD modes (one network each).")
+    time_budget_seconds: int = Field(120, ge=10, le=270, description="Stop starting new stocks after this many seconds; finished stocks are cached and the next call continues.")
+    max_stocks: int | None = Field(None, ge=1, le=1000, description="Only the first N stocks of the universe (testing aid).")
+    use_cache: bool = Field(True, description="Reuse cached per-stock results (same data date and parameters).")
+
+
+class DctVmdPrediction(CamelModel):
+    step: int
+    date: str
+    predicted_price: float
+    predicted_change_pct: float  # versus the last close
+
+
+class DctVmdHorizonMetrics(CamelModel):
+    step: int
+    mae: float
+    rmse: float
+    baseline_rmse: float
+    directional_accuracy: float | None = None
+
+
+class DctVmdMetrics(CamelModel):
+    """Out-of-sample metrics in price units, averaged over all horizons and evaluation origins."""
+
+    mae: float
+    rmse: float
+    mape: float
+    directional_accuracy: float | None = None  # % of origins/horizons whose direction was right
+    baseline_rmse: float  # naive "price stays at the origin level"
+    rmse_improvement_pct: float | None = None  # positive = better than the naive baseline
+    evaluation_origins: int
+    train_observations: int
+    test_observations: int
+    horizon_metrics: list[DctVmdHorizonMetrics] = []
+
+
+class DctVmdMethodResult(CamelModel):
+    status: str  # ok | failed
+    error: str | None = None
+    predictions: list[DctVmdPrediction] = []
+    metrics: DctVmdMetrics | None = None
+
+
+class DctVmdStockResult(CamelModel):
+    symbol: str
+    company_name: str | None = None
+    sector: str | None = None
+    last_close: float
+    last_date: str
+    dct_mfrfnn: DctVmdMethodResult
+    vmd_mfrfnn: DctVmdMethodResult
+
+
+class DctVmdFailure(CamelModel):
+    symbol: str
+    reason: str
+
+
+class DctVmdResponse(CamelModel):
+    universe: str
+    universe_label: str
+    universe_size: int  # stocks of the (possibly max_stocks-limited) request
+    processed: int  # stocks with at least one successful method
+    failed: int  # stocks that could not be modelled (see failures)
+    pending: int  # not attempted because the time budget ran out (call again to continue)
+    complete: bool
+    model: str
+    horizon: int
+    test_fraction: float
+    results: list[DctVmdStockResult]
+    failures: list[DctVmdFailure]
+    cache_hits: int = 0
+    elapsed_seconds: float = 0.0
+    methodology: list[str] = []
+    notes: list[str] = []
+    disclaimer: str = LINEAR_REGRESSION_DISCLAIMER
+    data_updated_at: str | None = None

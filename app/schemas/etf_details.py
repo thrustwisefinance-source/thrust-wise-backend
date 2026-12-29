@@ -12,6 +12,46 @@ class Holding(CamelModel):
     weight: float  # percent of fund, e.g. 6.9
 
 
+class ConstituentHolding(CamelModel):
+    """One row of the full portfolio (ETF Holdings & Constituents Explorer)."""
+
+    etf_symbol: str
+    etf_name: str | None = None
+    symbol: str | None = None  # underlying ticker; null when it cannot be resolved (or not an equity)
+    company_name: str | None = None
+    weight_pct: float | None = None  # percent of net assets
+    shares: float | None = None  # only when the filing reports a share count
+    market_value: float | None = None  # USD
+    reporting_date: str | None = None
+    isin: str | None = None
+    cusip: str | None = None
+    asset_category: str | None = None
+    country: str | None = None
+    currency: str | None = None
+
+
+class HoldingsExplorer(CamelModel):
+    """Complete holdings (opt-in via ``include_holdings=true``); additive to ``holdings``."""
+
+    status: str  # ok | partial | unavailable
+    source: str | None = None  # sec_nport | yahoo_finance | static_registry
+    source_url: str | None = None
+    complete: bool = False  # false = only a top-N subset is available
+    etf_symbol: str
+    etf_name: str | None = None
+    as_of: str | None = None  # fund reporting date of the portfolio
+    filing_date: str | None = None
+    total_holdings: int = 0
+    total_weight_pct: float | None = None
+    returned: int = 0
+    limit: int = 0
+    offset: int = 0
+    has_more: bool = False
+    warnings: list[str] = []
+    data_updated_at: str | None = None
+    holdings: list[ConstituentHolding] = []
+
+
 class PerformanceStats(CamelModel):
     ytd: float
     one_year: float
@@ -71,3 +111,4 @@ class EtfDetails(CamelModel):
     dividend_yield_source: str | None = None
     options: OptionsAnalysis | None = None  # only with include_options=true
     data_notes: list[str] = []
+    holdings_explorer: HoldingsExplorer | None = None  # only with include_holdings=true

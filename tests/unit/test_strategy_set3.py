@@ -187,9 +187,11 @@ def test_quantitative_set3_returns_the_three_independent_strategies(env):
     data = body["data"]
     assert data["symbol"] == "VOO" and data["category"] == "quantitative" and data["setName"] == "set3"
     assert [s["key"] for s in data["registeredStrategies"]] == [
-        RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID, "short_iron_condor", "compound_growth_calculator"]
+        RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID, "short_iron_condor", "compound_growth_calculator",
+        "money_flow_divergence"]
     st = data["strategies"]
     assert st["shortIronCondor"] is None and st["compoundGrowthCalculator"] is None  # opt-in strategies
+    assert st["moneyFlowDivergence"] is None  # opt-in: needs strategies=money_flow_divergence
     assert st["randomizedInvestmentSimulation"] is not None  # existing strategy preserved
     for key, sid in (("asymmetricVolatilityPersistence", AVP_ID), ("fedModelRelativeValuation", FED_ID)):
         s = st[key]
@@ -722,8 +724,14 @@ def test_only_additive_routes_were_added_to_the_application():
         # Stock Analytics -> Predictive Analytics (Linear Regression)
         ("GET", "/api/stocks/{symbol}/predictive/linear-regression"),
         ("GET", "/api/stocks/predictive/linear-regression"),  # all stocks of a universe
+        # Stock Analytics -> Predictive Analytics (DCT-MFRFNN / VMD-MFRFNN, whole universe)
+        ("POST", "/api/stocks/predictive/dct-vmd"),
+        # Stock Scanner / Technical Set 3 (Daily Price Momentum, Moving Average Crossover)
+        ("GET", "/api/scanners/technical_set3"),
     }
-    assert not {r for r in current if r[0] == "POST"} - {r for r in ORIGINAL_ROUTES if r[0] == "POST"}
+    # the only POST route added since the original application is the DCT-VMD predictive endpoint
+    assert {r for r in current if r[0] == "POST"} - {r for r in ORIGINAL_ROUTES if r[0] == "POST"} == {
+        ("POST", "/api/stocks/predictive/dct-vmd")}
 
 
 def test_existing_strategies_endpoint_is_still_served_by_the_original_router():
@@ -1478,7 +1486,7 @@ def test_quantitative_set3_exposes_bayesian_and_control_chart_models(env):
     r = env.get(Q + "?" + FAST + "bayes_horizon_days=2&bayes_seed=5&spc_window=40&spc_rules=1,2,5")
     assert r.status_code == 200, r.text
     d = r.json()["data"]
-    assert [s["key"] for s in d["registeredStrategies"]] == [RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID, "short_iron_condor", "compound_growth_calculator"]
+    assert [s["key"] for s in d["registeredStrategies"]] == [RAND_ID, AVP_ID, FED_ID, BAYES_ID, SPC_ID, "short_iron_condor", "compound_growth_calculator", "money_flow_divergence"]
     st = d["strategies"]
     assert st["randomizedInvestmentSimulation"] is not None  # existing strategy preserved
     b = st["bayesianReturnRiskModel"]
